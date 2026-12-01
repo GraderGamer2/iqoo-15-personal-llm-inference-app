@@ -85,7 +85,9 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3   # installs the SDK tools and accepts licenses
+      - uses: android-actions/setup-android@v3   # accepts the SDK licenses; Gradle downloads what it needs
+        with:
+          packages: ''                              # the default 'tools' package no longer exists and fails the step
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -102,7 +104,7 @@ jobs:
           else
             PASS="temporary-key-pass"
             keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass "$PASS" -keypass "$PASS" \
-              -alias app -dname "CN=Local LLM" -keyalg RSA -keysize 3072 -validity 36500
+              -alias app -dname "CN=nkz Inference" -keyalg RSA -keysize 3072 -validity 36500
             echo "::warning::No KEYSTORE_B64 secret set, so this APK is signed with a temporary key. Uninstall the previous build before installing a new one."
           fi
           echo "KS_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"

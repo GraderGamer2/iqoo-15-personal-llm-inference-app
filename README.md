@@ -1,4 +1,4 @@
-# iQOO 15 local LLM app
+# nkz's Inference (iQOO 15 local LLM app)
 
 Local GGUF inference tuned for the iQOO 15 (Snapdragon 8 Elite Gen 5): CPU, Adreno GPU (OpenCL) and
 Hexagon NPU backends. No logging, no telemetry, and (in this milestone) no network permission at all.
