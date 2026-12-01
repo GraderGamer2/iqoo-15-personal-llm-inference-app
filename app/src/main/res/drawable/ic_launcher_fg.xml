@@ -1,0 +1,7 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- a simple chip -->
+    <path android:fillColor="@color/icon_fg" android:pathData="M38,38h32a4,4 0 0 1 4,4v24a4,4 0 0 1 -4,4H38a4,4 0 0 1 -4,-4V42a4,4 0 0 1 4,-4z"/>
+    <path android:fillColor="@color/icon_bg" android:pathData="M46,46h16v16H46z"/>
+    <path android:fillColor="@color/icon_fg" android:pathData="M42,30h4v8h-4zM52,30h4v8h-4zM62,30h4v8h-4zM42,70h4v8h-4zM52,70h4v8h-4zM62,70h4v8h-4z"/>
+</vector>

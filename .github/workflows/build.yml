@@ -1,11 +1,11 @@
-name: Build native libraries (milestone 1)
+name: Build app
 
-# Builds llama.cpp (CPU + Adreno OpenCL + Hexagon NPU) and the JNI bridge inside Qualcomm's
-# Snapdragon toolchain image, then uploads the .so files as an artifact.
+# Job 1 builds llama.cpp (CPU + Adreno OpenCL + Hexagon NPU) and the JNI bridge inside Qualcomm's
+# Snapdragon toolchain image. Job 2 builds the signed release APK around those libraries.
 on:
   workflow_dispatch:
   push:
-    paths: ['native/**', '.github/workflows/native.yml']
+    paths: ['native/**', 'app/**', '*.kts', 'gradle.properties', '.github/workflows/build.yml']
 
 env:
   LLAMA_TAG: v1.1.0
@@ -58,7 +58,7 @@ jobs:
               test "$(cat /tmp/n)" -ge 13
               echo "== Hexagon skeleton for Snapdragon 8 Elite Gen 5 (v81) =="
               ls out/arm64-v8a/libggml-htp-v81.so
-              echo "== logging symbols linked into the bridge (expect none) =="
+              echo "== logging library linked into the bridge (expect none) =="
               "$NDKBIN/llvm-readelf" -d out/arm64-v8a/libiqoo_llm.so | grep -i "liblog" && exit 1 || echo none
             '
 
@@ -66,4 +66,62 @@ jobs:
         with:
           name: iqoo-native-libs
           path: external/llama.cpp/out/arm64-v8a/*.so
+          if-no-files-found: error
+
+  app:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: iqoo-native-libs
+          path: app/src/main/jniLibs/arm64-v8a
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3   # installs the SDK tools and accepts licenses
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: current
+
+      - name: Signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS_SECRET: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            PASS="$KS_PASS_SECRET"
+          else
+            PASS="temporary-key-pass"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass "$PASS" -keypass "$PASS" \
+              -alias app -dname "CN=Local LLM" -keyalg RSA -keysize 3072 -validity 36500
+            echo "::warning::No KEYSTORE_B64 secret set, so this APK is signed with a temporary key. Uninstall the previous build before installing a new one."
+          fi
+          echo "KS_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          echo "KS_PASS=$PASS" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=app" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Report APK size and permissions
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          ls -l "$APK"
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          echo "== permissions (expect none) =="
+          "$AAPT2" dump permissions "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iqoo-llm-apk
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
