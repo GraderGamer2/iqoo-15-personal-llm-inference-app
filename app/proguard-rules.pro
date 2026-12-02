@@ -7,3 +7,11 @@
     public static int w(...); public static int e(...); public static int wtf(...);
     public static int println(...);
 }
+
+# PDF text extraction (PdfBox-Android): keep it intact and tolerate optional classes it references.
+-keep class com.tom_roush.** { *; }
+-dontwarn com.tom_roush.**
+-dontwarn com.gemalto.jp2.**
+-dontwarn org.bouncycastle.**
+-dontwarn javax.xml.**
+-ignorewarnings

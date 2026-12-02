@@ -7,7 +7,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-data class Msg(val role: String, val content: String)
+/** [extra] is display-only (sources, search notes) and is never fed back to the model. */
+data class Msg(val role: String, val content: String, val extra: String = "")
 data class ChatMeta(val id: String, val title: String, val updated: Long)
 
 data class Settings(
@@ -28,6 +29,13 @@ data class Settings(
     val systemPrompt: String = "You are a helpful assistant.",
     val thinking: Boolean = false,
     val lastModel: String = "",
+    val webOn: Boolean = false,
+    val docsOn: Boolean = false,
+    val searchProviders: List<SearchProvider> = Search.defaults(),
+    val webResults: Int = 6,
+    val webPages: Int = 3,
+    val passages: Int = 5,
+    val enabledDocs: Set<String> = emptySet(),
 )
 
 /** Everything the app stores lives under filesDir: models/, chats/ and settings.json. */
@@ -60,6 +68,20 @@ class AppStore(private val ctx: Context) {
                 systemPrompt = j.optString("systemPrompt", d.systemPrompt),
                 thinking = j.optBoolean("thinking", d.thinking),
                 lastModel = j.optString("lastModel", d.lastModel),
+                webOn = j.optBoolean("webOn", d.webOn),
+                docsOn = j.optBoolean("docsOn", d.docsOn),
+                searchProviders = j.optJSONArray("searchProviders")?.let { a ->
+                    List(a.length()) { i ->
+                        val o = a.getJSONObject(i)
+                        SearchProvider(
+                            SearchKind.entries.firstOrNull { it.name == o.optString("kind") } ?: SearchKind.DDG,
+                            o.optString("key"), o.optBoolean("enabled", true), o.optString("url"), o.optString("header"))
+                    }
+                }?.takeIf { it.isNotEmpty() } ?: d.searchProviders,
+                webResults = j.optInt("webResults", d.webResults),
+                webPages = j.optInt("webPages", d.webPages),
+                passages = j.optInt("passages", d.passages),
+                enabledDocs = j.optJSONArray("enabledDocs")?.let { a -> List(a.length()) { a.getString(it) }.toSet() } ?: d.enabledDocs,
             )
         } catch (_: Exception) { d }
     }
@@ -72,6 +94,17 @@ class AppStore(private val ctx: Context) {
             .put("minP", s.minP.toDouble()).put("repeatPenalty", s.repeatPenalty.toDouble())
             .put("repeatLastN", s.repeatLastN).put("maxTokens", s.maxTokens)
             .put("systemPrompt", s.systemPrompt).put("thinking", s.thinking).put("lastModel", s.lastModel)
+            .put("webOn", s.webOn).put("docsOn", s.docsOn).put("webResults", s.webResults)
+            .put("webPages", s.webPages).put("passages", s.passages)
+        val provs = JSONArray()
+        s.searchProviders.forEach {
+            provs.put(JSONObject().put("kind", it.kind.name).put("key", it.key).put("enabled", it.enabled)
+                .put("url", it.url).put("header", it.header))
+        }
+        j.put("searchProviders", provs)
+        val docs = JSONArray()
+        s.enabledDocs.forEach { docs.put(it) }
+        j.put("enabledDocs", docs)
         try { settingsFile.writeText(j.toString()) } catch (_: Exception) {}
     }
 
@@ -126,14 +159,14 @@ class AppStore(private val ctx: Context) {
 
     fun loadChat(id: String): List<Msg> = try {
         val a = JSONObject(File(chatsDir, "$id.json").readText()).getJSONArray("messages")
-        List(a.length()) { Msg(a.getJSONObject(it).getString("r"), a.getJSONObject(it).getString("c")) }
+        List(a.length()) { Msg(a.getJSONObject(it).getString("r"), a.getJSONObject(it).getString("c"), a.getJSONObject(it).optString("x", "")) }
     } catch (_: Exception) { emptyList() }
 
     fun saveChat(id: String, messages: List<Msg>) {
         if (messages.isEmpty()) return
         val title = messages.firstOrNull { it.role == "user" }?.content?.trim()?.lineSequence()?.firstOrNull()?.take(48) ?: "Chat"
         val arr = JSONArray()
-        messages.forEach { arr.put(JSONObject().put("r", it.role).put("c", it.content)) }
+        messages.forEach { arr.put(JSONObject().put("r", it.role).put("c", it.content).put("x", it.extra)) }
         val j = JSONObject().put("id", id).put("title", title).put("updated", System.currentTimeMillis()).put("messages", arr)
         try { File(chatsDir, "$id.json").writeText(j.toString()) } catch (_: Exception) {}
     }

@@ -1,6 +1,7 @@
 package app.iqoo.llm
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -31,6 +33,8 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
@@ -65,16 +69,21 @@ import androidx.compose.ui.unit.dp
 import java.io.File
 import kotlin.concurrent.thread
 
-enum class Screen { Chat, Chats, Models, Settings }
+enum class Screen { Chat, Chats, Models, Settings, Discover, Docs }
 
 @Composable
 fun App() {
     var screen by remember { mutableStateOf(Screen.Chat) }
+    BackHandler(enabled = screen != Screen.Chat) {
+        screen = if (screen == Screen.Discover) Screen.Models else Screen.Chat
+    }
     when (screen) {
         Screen.Chat -> ChatScreen { screen = it }
         Screen.Chats -> ChatsScreen { screen = it }
         Screen.Models -> ModelsScreen { screen = it }
         Screen.Settings -> SettingsScreen { screen = it }
+        Screen.Discover -> DiscoverScreen { screen = it }
+        Screen.Docs -> DocsScreen { screen = it }
     }
 }
 
@@ -112,6 +121,15 @@ fun ChatScreen(go: (Screen) -> Unit) {
             )
         },
         bottomBar = {
+          Column {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PlainChip("Web", Engine.settings.webOn) { Engine.set { st -> st.copy(webOn = !st.webOn) }; Engine.persistSettings() }
+                PlainChip("Docs (${Engine.settings.enabledDocs.size})", Engine.settings.docsOn) {
+                    Engine.set { st -> st.copy(docsOn = !st.docsOn) }; Engine.persistSettings()
+                }
+                PlainChip("Manage docs", false) { go(Screen.Docs) }
+            }
             Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.Bottom) {
                 OutlinedTextField(
                     value = input,
@@ -131,6 +149,7 @@ fun ChatScreen(go: (Screen) -> Unit) {
                     ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
                 }
             }
+          }
         },
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
@@ -149,7 +168,7 @@ fun ChatScreen(go: (Screen) -> Unit) {
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(msgs.size) { i -> Bubble(msgs[i]) }
+                    items(msgs.size) { i -> Bubble(msgs[i], i == msgs.lastIndex) }
                     item {
                         if (Engine.statsLine.isNotEmpty())
                             Text(Engine.statsLine, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -163,7 +182,7 @@ fun ChatScreen(go: (Screen) -> Unit) {
 }
 
 @Composable
-private fun Bubble(m: Msg) {
+private fun Bubble(m: Msg, isLast: Boolean) {
     val user = m.role == "user"
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
         horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
@@ -174,14 +193,22 @@ private fun Bubble(m: Msg) {
             contentColor = if (user) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
         ) {
             SelectionContainer {
-                Text(m.content.ifEmpty { "…" }, Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    val placeholder = if (isLast && Engine.generating && Engine.phase.isNotEmpty()) Engine.phase else "…"
+                    Text(m.content.ifEmpty { placeholder })
+                    if (m.extra.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(m.extra, style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun Banner(text: String) {
+fun Banner(text: String) {
     Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer) {
         Text(text, Modifier.padding(12.dp))
@@ -230,7 +257,7 @@ fun ModelsScreen(go: (Screen) -> Unit) {
     var importing by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<String?>(null) }
-    val files = remember(refresh) { Engine.store.listModels() }
+    val files = remember(refresh, Downloads.version) { Engine.store.listModels() }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -253,7 +280,9 @@ fun ModelsScreen(go: (Screen) -> Unit) {
             navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-            Button({ picker.launch(arrayOf("*/*")) }, enabled = importing == null, modifier = Modifier.fillMaxWidth()) {
+            Button({ go(Screen.Discover) }, modifier = Modifier.fillMaxWidth()) { Text("Browse Hugging Face") }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = importing == null, modifier = Modifier.fillMaxWidth()) {
                 Text(importing ?: "Import a GGUF file")
             }
             message?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
@@ -343,8 +372,12 @@ fun SettingsScreen(go: (Screen) -> Unit) {
             OutlinedTextField(s.systemPrompt, { Engine.set { st -> st.copy(systemPrompt = it) } },
                 Modifier.fillMaxWidth(), minLines = 3, maxLines = 8)
 
+            SearchSettings()
+
             Section("Privacy")
-            Hint("This build has no network permission, no logging, and no analytics. Chats, models, and settings stay in the app's private folder.")
+            Hint("No logging, no analytics, no accounts. The network is used only when you browse Hugging Face, turn on Web, or test search: " +
+                "a Hugging Face request carries your search words, a web search sends your question to the provider you chose, " +
+                "and pages are fetched directly from their sites. Chats, documents, models, and settings stay in the app's private folder.")
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -353,19 +386,19 @@ fun SettingsScreen(go: (Screen) -> Unit) {
 private fun round2(v: Float) = Math.round(v * 100f) / 100f
 
 @Composable
-private fun Section(title: String) {
+fun Section(title: String) {
     Spacer(Modifier.height(20.dp))
     Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
     HorizontalDivider(Modifier.padding(vertical = 8.dp))
 }
 
 @Composable
-private fun Hint(text: String) =
+fun Hint(text: String) =
     Text(text, Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 
 @Composable
-private fun SliderRow(label: String, value: Float, range: ClosedFloatingPointRange<Float>, steps: Int,
+fun SliderRow(label: String, value: Float, range: ClosedFloatingPointRange<Float>, steps: Int,
                       display: String, onChange: (Float) -> Unit) {
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -377,7 +410,7 @@ private fun SliderRow(label: String, value: Float, range: ClosedFloatingPointRan
 }
 
 @Composable
-private fun <T> Choice(options: List<T>, selected: T, label: (T) -> String, onSelect: (T) -> Unit) {
+fun <T> Choice(options: List<T>, selected: T, label: (T) -> String, onSelect: (T) -> Unit) {
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         options.forEachIndexed { i, o ->
             SegmentedButton(
@@ -392,7 +425,7 @@ private fun <T> Choice(options: List<T>, selected: T, label: (T) -> String, onSe
 
 /** A switch with no sliding animation. */
 @Composable
-private fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f))
@@ -405,5 +438,19 @@ private fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit)
             Box(Modifier.size(22.dp).clip(CircleShape)
                 .background(if (checked) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.outline))
         }
+    }
+}
+
+/** A chip with no animation. */
+@Composable
+fun PlainChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.clip(RoundedCornerShape(16.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge,
+            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
     }
 }

@@ -1,12 +1,13 @@
 # nkz's Inference (iQOO 15 local LLM app)
 
 Local GGUF inference tuned for the iQOO 15 (Snapdragon 8 Elite Gen 5): CPU, Adreno GPU (OpenCL) and
-Hexagon NPU backends. No logging, no telemetry, and (in this milestone) no network permission at all.
+Hexagon NPU backends. No logging, no telemetry. The only permission is INTERNET.
 
 ## Status
 - [x] Milestone 1: native layer + workflow (built green)
-- [x] Milestone 2: app shell: chat, model import, settings, Material You, no animations  <- this zip
-- [ ] Milestone 3: Hugging Face browser, documents/RAG, web search with fallbacks (INTERNET permission arrives here)
+- [x] Milestone 2: app shell: chat, model import, settings, Material You, no animations
+- [x] Milestone 3: Hugging Face browser, documents + retrieval, web search with automatic fallback  <- this zip
+- [ ] Later: OCR / vision for pictures and scanned PDFs, embedding-based retrieval
 
 ## Build
 1. Replace the old `.github/workflows/native.yml` with `.github/workflows/build.yml` (delete the old file).
