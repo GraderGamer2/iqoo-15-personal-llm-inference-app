@@ -111,8 +111,18 @@ jobs:
           echo "KS_PASS=$PASS" >> "$GITHUB_ENV"
           echo "KS_ALIAS=app" >> "$GITHUB_ENV"
 
-      - name: Build release APK
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: Build release APK (retries only on download errors)
+        shell: bash
+        run: |
+          # Maven Central sometimes answers GitHub's shared IPs with "429 Too Many Requests".
+          # That is not a code problem, so wait and try again. Real build errors fail immediately.
+          for attempt in 1 2 3 4 5; do
+            if gradle :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log; then exit 0; fi
+            if ! grep -qE "status code 429|Could not GET|Could not resolve|Read timed out|Connection reset" build.log; then exit 1; fi
+            echo "::warning::Dependency download failed (attempt $attempt of 5). Retrying in $((attempt * 45)) seconds."
+            sleep $((attempt * 45))
+          done
+          exit 1
 
       - name: Report APK size and permissions
         run: |
