@@ -8,11 +8,15 @@ internal val contextChoices = listOf(2048, 4096, 8192, 16384, 32768, MAX_CONTEXT
 internal val replyChoices = listOf(256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
 internal val reasoningChoices = listOf(1024, 2048, 4096, DEFAULT_REASONING_TOKENS, 16384)
 
+internal fun kvBytesPerToken(info: ModelInfo?, q8Kv: Boolean): Long {
+    val fp16 = info?.kvBytesPerToken?.takeIf { it > 0 } ?: 256L * 1024
+    return if (q8Kv) fp16 * 34 / 64 else fp16
+}
+
 internal fun autoContext(availableBytes: Long, modelBytes: Long, info: ModelInfo?, q8Kv: Boolean,
                          replyTokens: Int, reasoningTokens: Int): Int {
     val trained = info?.context?.takeIf { it > 0 } ?: 8192
-    val fp16 = info?.kvBytesPerToken?.takeIf { it > 0 } ?: 256L * 1024
-    val bytesPerToken = if (q8Kv) fp16 * 34 / 64 else fp16
+    val bytesPerToken = kvBytesPerToken(info, q8Kv)
     val usable = (availableBytes - modelBytes - 5 * GIB / 2).coerceAtLeast(0)
     val estimate = usable / bytesPerToken.coerceAtLeast(1)
     val ceiling = if (replyTokens + reasoningTokens > 24576) MAX_CONTEXT_TOKENS else 32768

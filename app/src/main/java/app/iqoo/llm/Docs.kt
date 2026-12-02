@@ -19,6 +19,10 @@ data class DocMeta(val id: String, val name: String, val chars: Int, val chunks:
 /** Imported documents live in filesDir/docs as pre-chunked text. */
 class DocStore(root: File) {
     private val dir = File(root, "docs").apply { mkdirs() }
+    private data class IndexedDocument(val chunks: List<String>, val terms: List<Rag.Terms>, val chars: Long)
+    private val index = LinkedHashMap<String, IndexedDocument>(8, 0.75f, true)
+    private var indexChars = 0L
+    private val indexLimit = 300_000L
 
     fun list(): List<DocMeta> =
         (dir.listFiles { f -> f.name.endsWith(".meta") } ?: emptyArray()).mapNotNull { f ->
@@ -40,12 +44,33 @@ class DocStore(root: File) {
         return meta
     }
 
-    fun chunks(id: String): List<String> = try {
+    private fun chunks(id: String): List<String> = try {
         val a = JSONArray(File(dir, "$id.chunks").readText())
         List(a.length()) { a.getString(it) }
     } catch (_: Exception) { emptyList() }
 
+    @Synchronized
+    internal fun passages(id: String, source: Int): List<Passage> {
+        index[id]?.let { saved ->
+            return saved.chunks.mapIndexed { i, text -> Passage(source, text, saved.terms[i]) }
+        }
+        val texts = chunks(id)
+        val chars = texts.sumOf { it.length.toLong() }
+        if (chars == 0L || chars > indexLimit) return texts.map { Passage(source, it) }
+        while (indexChars + chars > indexLimit) {
+            val oldest = index.entries.iterator()
+            indexChars -= oldest.next().value.chars
+            oldest.remove()
+        }
+        val terms = texts.map { Rag.index(it) }
+        index[id] = IndexedDocument(texts, terms, chars)
+        indexChars += chars
+        return texts.mapIndexed { i, text -> Passage(source, text, terms[i]) }
+    }
+
+    @Synchronized
     fun delete(id: String) {
+        indexChars -= index.remove(id)?.chars ?: 0L
         File(dir, "$id.meta").delete()
         File(dir, "$id.chunks").delete()
     }

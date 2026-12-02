@@ -4,7 +4,7 @@ set -euo pipefail
 # Run in the pinned llama.cpp checkout, inside the Snapdragon toolchain image.
 ndk_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 arm_arch=armv8.7a+fp16+dotprod+i8mm
-arm_flags="-march=$arm_arch -fvectorize -ffp-model=fast -fno-finite-math-only -flto -D_GNU_SOURCE"
+arm_flags="-march=$arm_arch -fvectorize -ffp-model=precise -flto -D_GNU_SOURCE"
 if "$ndk_bin/aarch64-linux-android34-clang" -mtune=oryon-1 -x c -fsyntax-only - </dev/null; then
     arm_flags+=" -mtune=oryon-1"
 fi
@@ -40,7 +40,7 @@ done
 cp pkg/lib/libggml-htp-v81.so "$out/"
 
 ls -lh "$out"
-test "$("$ndk_bin/llvm-nm" -D --defined-only "$out/libiqoo_llm.so" | grep -c 'Java_app_iqoo_llm_Llm_native')" = 14
+test "$("$ndk_bin/llvm-nm" -D --defined-only "$out/libiqoo_llm.so" | grep -c 'Java_app_iqoo_llm_Llm_native')" = 15
 if "$ndk_bin/llvm-readelf" -d "$out/libiqoo_llm.so" "$out/libggml.so" |
         grep -Eq '\[lib(OpenCL|cdsprpc|log)\.so\]'; then
     echo "The bridge or backend loader depends on an optional driver or liblog." >&2

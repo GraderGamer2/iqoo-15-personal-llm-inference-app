@@ -15,6 +15,7 @@ data class ChatMeta(val id: String, val title: String, val updated: Long)
 
 data class Settings(
     val backend: Backend = Backend.AUTO,
+    val npuSessions: Int = 0,
     val threads: Int = 6,
     val contextLength: Int = 0,
     val batch: Int = 512,
@@ -57,6 +58,7 @@ class AppStore(private val ctx: Context) {
             val j = JSONObject(settingsFile.readFully().toString(Charsets.UTF_8))
             Settings(
                 backend = Backend.entries.firstOrNull { it.name == j.optString("backend") } ?: d.backend,
+                npuSessions = j.optInt("npuSessions", d.npuSessions).coerceIn(0, 3),
                 threads = j.optInt("threads", d.threads),
                 contextLength = j.optInt("contextLength", d.contextLength).coerceIn(0, MAX_CONTEXT_TOKENS),
                 batch = j.optInt("batch", d.batch),
@@ -100,7 +102,8 @@ class AppStore(private val ctx: Context) {
     @Synchronized
     fun saveSettings(s: Settings) {
         val j = JSONObject()
-            .put("backend", s.backend.name).put("threads", s.threads).put("contextLength", s.contextLength)
+            .put("backend", s.backend.name).put("npuSessions", s.npuSessions)
+            .put("threads", s.threads).put("contextLength", s.contextLength)
             .put("batch", s.batch).put("flashAttn", s.flashAttn).put("q8Kv", s.q8Kv).put("mmap", s.mmap)
             .put("temperature", s.temperature.toDouble()).put("topK", s.topK).put("topP", s.topP.toDouble())
             .put("minP", s.minP.toDouble()).put("repeatPenalty", s.repeatPenalty.toDouble())

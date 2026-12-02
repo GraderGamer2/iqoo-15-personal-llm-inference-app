@@ -12,4 +12,14 @@ class MainActivity : ComponentActivity() {
         Engine.init(applicationContext)
         setContent { AppTheme { App() } }
     }
+
+    override fun onStart() {
+        super.onStart()
+        Engine.appVisible()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        Engine.trimMemory(level)
+    }
 }

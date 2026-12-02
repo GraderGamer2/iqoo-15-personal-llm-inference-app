@@ -105,9 +105,12 @@ object Html {
     private val blocks = Regex("(?i)</?(p|div|br|li|tr|h[1-6]|section|article|ul|ol|table|blockquote|pre|header)\\b[^>]*>")
     private val tags = Regex("<[^>]+>")
     private val titleRe = Regex("(?is)<title[^>]*>(.*?)</title>")
+    private val whitespace = Regex("\\s+")
+    private val inlineSpace = Regex("[ \\t\\u00A0]+")
+    private val entity = Regex("&(#x?[0-9a-fA-F]+|[a-zA-Z]+);")
 
     fun title(html: String): String =
-        titleRe.find(html)?.groupValues?.get(1)?.let { decode(it).trim().replace(Regex("\\s+"), " ") } ?: ""
+        titleRe.find(html)?.groupValues?.get(1)?.let { decode(it).trim().replace(whitespace, " ") } ?: ""
 
     fun toText(html: String): String {
         var s = drop.replace(html, " ")
@@ -117,8 +120,8 @@ object Html {
         s = decode(s)
         val out = StringBuilder()
         var blank = 0
-        for (line in s.lines()) {
-            val t = line.replace(Regex("[ \\t\\u00A0]+"), " ").trim()
+        for (line in s.lineSequence()) {
+            val t = line.replace(inlineSpace, " ").trim()
             if (t.isEmpty()) { blank++; if (blank == 1 && out.isNotEmpty()) out.append('\n') } else { blank = 0; out.append(t).append('\n') }
         }
         return out.toString().trim()
@@ -126,7 +129,7 @@ object Html {
 
     fun decode(s: String): String {
         if (!s.contains('&')) return s
-        return Regex("&(#x?[0-9a-fA-F]+|[a-zA-Z]+);").replace(s) { m ->
+        return entity.replace(s) { m ->
             val e = m.groupValues[1]
             when {
                 e.startsWith("#x", ignoreCase = true) -> decodePoint(e.substring(2).toIntOrNull(16)) ?: m.value

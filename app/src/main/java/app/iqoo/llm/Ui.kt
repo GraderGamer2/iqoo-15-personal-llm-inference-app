@@ -155,8 +155,8 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                         val context = if (Engine.activeContext > 0) " · ${Engine.activeContext} context" else ""
                         val summary = when {
                             active == null || Engine.loading -> Engine.status
-                            Engine.backendReport.isNotEmpty() -> "${active.label}$context · fallback"
-                            else -> active.label + context
+                            Engine.backendReport.isNotEmpty() -> "${Engine.activeBackendLabel}$context · fallback"
+                            else -> Engine.activeBackendLabel + context
                         }
                         Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -267,9 +267,9 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    items(msgs.size, key = { "$chatId-$it" }) { i ->
+                    items(msgs.size, key = { "$chatId-$it" }, contentType = { msgs[it].role }) { i ->
                         val last = i == msgs.lastIndex
                         val trackHeight = if (last && Engine.settings.autoScroll) {
                             Modifier.onSizeChanged {
@@ -302,9 +302,9 @@ private fun Bubble(m: Msg, isLast: Boolean, expanded: Boolean, modifier: Modifie
     val user = m.role == "user"
     val running = isLast && Engine.generating
     Column(
-        modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        modifier.fillMaxWidth().padding(horizontal = 16.dp),
         horizontalAlignment = if (user) Alignment.End else Alignment.Start,
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (m.hasReasoning) {
             Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -318,36 +318,37 @@ private fun Bubble(m: Msg, isLast: Boolean, expanded: Boolean, modifier: Modifie
                     }
                     if (expanded && m.reasoning.isNotEmpty()) {
                         SelectionContainer {
-                            MessageText(m.reasoning, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp))
+                            MessageText(m.reasoning, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                                streaming = running && m.thinking)
                         }
                     }
                 }
             }
         }
 
-        if (m.content.isNotBlank() || m.extra.isNotBlank() || (running && !m.thinking)) {
+        if (user) {
             Surface(
-                modifier = if (user) Modifier.widthIn(max = 340.dp) else Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                color = if (user) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                contentColor = if (user) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                Modifier.widthIn(max = 340.dp), shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
             ) {
                 SelectionContainer {
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (m.image.isNotEmpty()) {
                             Text(m.image, style = MaterialTheme.typography.labelMedium)
-                            Spacer(Modifier.height(4.dp))
                         }
-                        if (m.content.isNotBlank()) {
-                            if (user) Text(m.content) else MessageText(m.content, style = MaterialTheme.typography.bodyLarge)
-                        } else if (running && Engine.phase.isNotEmpty()) {
-                            Text(Engine.phase, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (m.extra.isNotEmpty()) {
-                            if (m.content.isNotEmpty()) Spacer(Modifier.height(8.dp))
-                            MessageText(m.extra, style = MaterialTheme.typography.bodySmall)
-                        }
+                        Text(m.content, style = MaterialTheme.typography.bodyLarge)
                     }
+                }
+            }
+        } else {
+            SelectionContainer {
+                Column(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (m.content.isNotBlank()) {
+                        MessageText(m.content, style = MaterialTheme.typography.bodyLarge, streaming = running)
+                    } else if (running && !m.thinking && Engine.phase.isNotEmpty()) {
+                        Text(Engine.phase, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (m.extra.isNotEmpty()) ReplyDetails(m.extra)
                 }
             }
         }
@@ -466,7 +467,7 @@ fun ModelsScreen(go: (Screen) -> Unit) {
                                 Column(Modifier.weight(1f)) {
                                     Text(Engine.modelName.orEmpty(), style = MaterialTheme.typography.titleMedium,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Text("${Engine.activeBackend?.label} · ${Engine.activeContext} context",
+                                    Text("${Engine.activeBackendLabel} · ${Engine.activeContext} context",
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                                 TextButton({ Engine.unload() }, enabled = !busy) { Text("Unload") }
@@ -557,7 +558,7 @@ fun SettingsScreen(go: (Screen) -> Unit) {
             Text("Backend", style = MaterialTheme.typography.labelLarge)
             val engineIdle = !Engine.loading && !Engine.generating
             Choice(Backend.entries, s.backend, { it.label }, enabled = engineIdle, onSelect = Engine::selectBackend)
-            Hint("Auto tries Hexagon NPU, then Adreno GPU, then CPU. The chat header shows the backend actually in use.")
+            Hint("Auto uses your latest matching benchmark. Without a result it tries Hexagon, Adreno, then CPU.")
             for (backend in listOf(Backend.NPU, Backend.GPU, Backend.CPU)) {
                 val device = Engine.devices.firstOrNull { it.backend == backend }
                 val status = when {
@@ -573,6 +574,13 @@ fun SettingsScreen(go: (Screen) -> Unit) {
                 }
             }
             if (Engine.backendReport.isNotEmpty()) Hint(Engine.backendReport)
+            Text("Hexagon sessions", style = MaterialTheme.typography.labelLarge)
+            Choice(listOf(0, 1, 2, 3), s.npuSessions, { if (it == 0) "Auto" else "$it" }, enabled = engineIdle) { count ->
+                Engine.set { it.copy(npuSessions = count) }
+                Engine.persistSettings()
+            }
+            Hint("Auto estimates how many virtual sessions fit the model and context. The app can retry with fewer sessions.")
+            BackendBenchmark()
             SliderRow("CPU threads", s.threads.toFloat(), 1f..8f, 6, "${s.threads}", { Engine.set { st -> st.copy(threads = it.toInt()) } })
             Toggle("Automatic context length", s.contextLength == 0) { auto ->
                 Engine.set { it.copy(contextLength = if (auto) 0 else 4096) }
@@ -590,6 +598,7 @@ fun SettingsScreen(go: (Screen) -> Unit) {
             Choice(listOf(128, 256, 512, 1024), s.batch, { "$it" }) { Engine.set { st -> st.copy(batch = it) }; Engine.persistSettings() }
             Toggle("Flash attention", s.flashAttn) { Engine.set { st -> st.copy(flashAttn = it) }; Engine.persistSettings() }
             Toggle("8-bit KV cache (saves memory)", s.q8Kv) { Engine.set { st -> st.copy(q8Kv = it) }; Engine.persistSettings() }
+            if (s.q8Kv) Hint("This cache format requires flash attention. The selected model and backend must support it.")
             Toggle("Memory-map model file", s.mmap) { Engine.set { st -> st.copy(mmap = it) }; Engine.persistSettings() }
             Hint("Engine changes apply the next time a model is loaded.")
             if (Engine.ready) {
@@ -637,6 +646,21 @@ fun SettingsScreen(go: (Screen) -> Unit) {
                 "and pages are fetched directly from their sites. Chats, documents, models, and settings stay in the app's private folder.")
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+@Composable
+private fun BackendBenchmark() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(Engine::benchmarkModel, enabled = Engine.ready && !Engine.generating) { Text("Benchmark model") }
+        if (Engine.benchmarking) TextButton(Engine::stopBenchmark) { Text("Stop benchmark") }
+    }
+    if (Engine.benchmarkMessage.isNotEmpty()) Hint(Engine.benchmarkMessage)
+    for (row in Engine.benchmarkRows) {
+        val result = row.timing?.let {
+            String.format(java.util.Locale.US, "%.1f prompt · %.1f decode tok/s", it.promptTps, it.decodeTps)
+        } ?: row.unavailable
+        Hint("${row.choice.label} · $result")
     }
 }
 

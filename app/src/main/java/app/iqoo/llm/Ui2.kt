@@ -174,8 +174,7 @@ private fun EntryCard(repo: String, e: HfEntry) {
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.padding(16.dp)) {
             Text(e.label, style = MaterialTheme.typography.titleSmall)
-            val tip = if (e.quant == "Q4_0") " · fastest on GPU and NPU" else ""
-            Text("%.2f GB%s%s".format(gb, if (fit.isNotEmpty()) " · $fit" else "", tip),
+            Text("%.2f GB%s".format(gb, if (fit.isNotEmpty()) " · $fit" else ""),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(10.dp))
             when {

@@ -23,6 +23,7 @@ import org.commonmark.node.SoftLineBreak
 import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.Text
 import org.commonmark.node.ThematicBreak
+import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
 
 internal data class MarkdownSpan(
@@ -48,15 +49,48 @@ internal sealed interface MarkdownBlock {
 internal object Markdown {
     private val parser = Parser.builder()
         .extensions(listOf(TablesExtension.create(), StrikethroughExtension.create()))
+        .includeSourceSpans(IncludeSourceSpans.BLOCKS)
         .build()
     private val bareUrl = Regex("""https?://[^\s<>"`]+""", RegexOption.IGNORE_CASE)
 
     fun parse(text: String): List<MarkdownBlock> = blocks(parser.parse(text))
 
+    /** Retain completed top-level blocks and reparse the changing tail until the reply ends. */
+    class Streaming {
+        private var previous = ""
+        private var offset = 0
+        private var settled = emptyList<MarkdownBlock>()
+        private val definition = Regex("] *:")
+
+        fun parse(text: String, streaming: Boolean): List<MarkdownBlock> {
+            if (!streaming || !text.startsWith(previous) || definition.containsMatchIn(text)) {
+                previous = ""
+                offset = 0
+                settled = emptyList()
+                return Markdown.parse(text)
+            }
+            if (text.length < 1024) return Markdown.parse(text)
+            val nodes = parser.parse(text.substring(offset)).children().toList()
+            val tail = (nodes.size - 2).coerceAtLeast(0)
+            val boundary = nodes.getOrNull(tail)?.sourceSpans?.firstOrNull()
+            val rendered = nodes.map(::block)
+            if (tail > 0 && boundary != null && boundary.inputIndex >= boundary.columnIndex) {
+                val prefix = settled
+                settled = prefix + rendered.take(tail).filterNotNull()
+                offset += boundary.inputIndex - boundary.columnIndex
+                previous = text
+                return prefix + rendered.filterNotNull()
+            }
+            previous = text
+            return settled + rendered.filterNotNull()
+        }
+    }
+
     private fun Node.children(): Sequence<Node> = generateSequence(firstChild) { it.next }
 
-    private fun blocks(node: Node): List<MarkdownBlock> = node.children().mapNotNull { child ->
-        when (child) {
+    private fun blocks(node: Node): List<MarkdownBlock> = node.children().mapNotNull(::block).toList()
+
+    private fun block(child: Node): MarkdownBlock? = when (child) {
             is Paragraph -> MarkdownBlock.Prose(spans(child))
             is Heading -> MarkdownBlock.Prose(spans(child), child.level)
             is BlockQuote -> MarkdownBlock.Quote(blocks(child))
@@ -69,8 +103,7 @@ internal object Markdown {
             is HtmlBlock -> MarkdownBlock.Prose(listOf(MarkdownSpan(child.literal)))
             is ThematicBreak -> MarkdownBlock.Rule
             else -> null
-        }
-    }.toList()
+    }
 
     private fun table(node: TableBlock): MarkdownBlock.Table {
         val rows = node.children().flatMap { section -> section.children() }.map { row ->
@@ -87,7 +120,8 @@ internal object Markdown {
                 is Text -> if (style.url == null && !style.code) {
                     appendText(node.literal, style)
                 } else add(style.copy(text = node.literal))
-                is SoftLineBreak, is HardLineBreak -> add(style.copy(text = "\n"))
+                is SoftLineBreak -> add(style.copy(text = " "))
+                is HardLineBreak -> add(style.copy(text = "\n"))
                 is Code -> add(style.copy(text = node.literal, code = true))
                 is HtmlInline -> add(style.copy(text = node.literal))
                 else -> {

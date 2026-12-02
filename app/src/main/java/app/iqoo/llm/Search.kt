@@ -6,6 +6,9 @@ import java.net.URI
 
 data class Hit(val title: String, val url: String, val snippet: String)
 
+/** A fragment selects part of a page and does not change its HTTP response. */
+internal fun pageIdentity(url: String): String = url.substringBefore('#')
+
 enum class SearchKind(val label: String) {
     KEENABLE("Keenable"), DDG("DuckDuckGo"), TAVILY("Tavily"), EXA("Exa"),
     SERPER("Serper"), BRAVE("Brave Search"), CUSTOM("Custom endpoint"),
@@ -71,7 +74,8 @@ object Search {
             val until = cooldownUntil[p] ?: 0L
             if (until > now) { notes.add("${label(p)}: paused for ${(until - now) / 1000}s"); continue }
             try {
-                val hits = run(p, query, max).filter { it.url.startsWith("https://") }.distinctBy { it.url }.take(max)
+                val hits = run(p, query, max).filter { it.url.startsWith("https://") }
+                    .distinctBy { pageIdentity(it.url) }.take(max)
                 if (hits.isNotEmpty()) return SearchOutcome(hits, label(p), notes)
                 notes.add("${label(p)}: no results")
             } catch (e: HttpError) {

@@ -1,6 +1,7 @@
 package app.iqoo.llm
 
 import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -15,7 +16,9 @@ import androidx.compose.runtime.setValue
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** App-wide state plus the single worker thread that owns every native call. Nothing here logs. */
@@ -27,12 +30,23 @@ object Engine {
     private lateinit var appCtx: Context
     private var started = false
     private val worker = Executors.newSingleThreadExecutor()
+    private val pageWorkers = Executors.newFixedThreadPool(3)
     private val main = Handler(Looper.getMainLooper())
     private val pageLink = Regex("""https://[^\s<>"']+""")
     @Volatile private var cancelled = false
     private var loaded: LoadedModel? = null
+    private var trimPending = false
+    private var preference: Pair<PerformanceKey, BackendChoice>? = null
 
-    private data class LoadedModel(val file: File, val options: Settings, val backend: Backend, val context: Int)
+    private data class PerformanceKey(
+        val parts: List<Triple<String, Long, Long>>, val context: Int, val threads: Int, val batch: Int,
+        val flash: Boolean, val q8: Boolean, val mmap: Boolean, val sessions: Int,
+    )
+
+    private data class LoadedModel(
+        val file: File, val options: Settings, val choice: BackendChoice, val context: Int,
+        val key: PerformanceKey, val fallback: List<BackendChoice>,
+    )
 
     var settings by mutableStateOf(Settings())
     var status by mutableStateOf("No model loaded")
@@ -40,6 +54,7 @@ object Engine {
     var loading by mutableStateOf(false)
     var modelName by mutableStateOf<String?>(null)
     var activeBackend by mutableStateOf<Backend?>(null)
+    var activeBackendLabel by mutableStateOf("")
     var generating by mutableStateOf(false)
     var statsLine by mutableStateOf("")
     var devices by mutableStateOf<List<Device>>(emptyList())
@@ -53,6 +68,12 @@ object Engine {
     var docsStatus by mutableStateOf("")
     var docsVersion by mutableIntStateOf(0)
     var searchTest by mutableStateOf("")
+    internal var benchmarking by mutableStateOf(false)
+        private set
+    internal var benchmarkRows by mutableStateOf<List<BenchmarkRow>>(emptyList())
+        private set
+    internal var benchmarkMessage by mutableStateOf("")
+        private set
     val messages = mutableStateListOf<Msg>()
 
     val ready: Boolean get() = activeBackend != null && !loading
@@ -73,7 +94,7 @@ object Engine {
             try {
                 npuStatus = when (Llm.init(libDir)) {
                     -1 -> error("The APK could not initialize the CPU backend.")
-                    0 -> "Hexagon v81 session opened."
+                    0 -> "Hexagon v81 available."
                     1 -> "The APK is missing the Hexagon v81 kernel."
                     2 -> "OriginOS does not expose the FastRPC driver (libcdsprpc.so) to this app."
                     3 -> "FastRPC is accessible, but the Hexagon backend could not register a device."
@@ -105,11 +126,12 @@ object Engine {
         if (!initialized || loading || generating) return
         loading = true
         cancelled = false
+        Llm.clearStop()
         status = "Loading ${file.name}…"
         val options = settings
         worker.execute {
             val next = try {
-                loadBackends(file, options, options.backend.candidates())
+                loadBackends(file, options)
             } catch (_: Exception) {
                 status = "Could not load this model."
                 null
@@ -120,12 +142,13 @@ object Engine {
                     persistSettings()
                 }
                 loading = false
+                trimIfIdle()
             }
         }
     }
 
-    private fun loadBackends(file: File, options: Settings, candidates: List<Backend>,
-                             priorFailures: List<String> = emptyList()): LoadedModel? {
+    private fun loadBackends(file: File, options: Settings, candidates: List<BackendChoice>? = null,
+                             priorFailures: List<String> = emptyList(), contextOverride: Int? = null): LoadedModel? {
         clearLoadedModel()
         backendReport = ""
         val parts = store.modelParts(file)
@@ -134,52 +157,61 @@ object Engine {
             status = "This GGUF is missing a file or a shard."
             return null
         }
-        val requested = if (options.contextLength == 0) {
-            autoContext(memory().availMem, parts.sumOf { it.length() }, info, options.q8Kv,
+        val modelBytes = parts.sumOf { it.length() }
+        val requested = contextOverride ?: if (options.contextLength == 0) {
+            autoContext(memory().availMem, modelBytes, info, options.q8Kv,
                 options.maxTokens, if (options.thinking) options.reasoningTokens else 0)
         } else options.contextLength
+        val key = PerformanceKey(parts.sortedBy { it.name }.map { Triple(it.absolutePath, it.length(), it.lastModified()) },
+            requested, options.threads, options.batch, options.flashAttn, options.q8Kv, options.mmap, options.npuSessions)
+        val sessions = options.npuSessions.takeIf { it > 0 }
+            ?: automaticNpuSessions(modelBytes, requested, kvBytesPerToken(info, options.q8Kv))
+        val measured = preference?.takeIf { it.first == key }?.second
+        val attempts = candidates ?: backendChoices(options.backend, sessions, measured)
         val failures = priorFailures.toMutableList()
-        for (backend in candidates) {
+        for ((index, choice) in attempts.withIndex()) {
             if (cancelled) break
-            if (devices.none { it.backend == backend }) {
-                failures.add("${backend.label} unavailable")
+            if (devices.none { it.backend == choice.backend }) {
+                failures.add("${choice.label} unavailable")
                 continue
             }
-            status = "Loading ${file.name} on ${backend.label}…"
-            var ctx = requested.coerceAtLeast(128)
-            var code: Int
-            do {
-                code = Llm.load(file.absolutePath, backend, ctx, options.threads, minOf(options.batch, ctx),
-                    options.flashAttn, options.q8Kv, options.mmap)
-                if (code == 0) {
-                    val fresh = LoadedModel(file, options, backend, Llm.contextSize())
-                    loaded = fresh
-                    activeBackend = backend
-                    activeContext = fresh.context
-                    modelName = info?.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
-                    backendReport = failures.joinToString(" · ")
-                    status = if (failures.isEmpty()) "Ready" else "Using ${backend.label} after fallback"
-                    return fresh
-                }
-                if (code != -2 || options.contextLength != 0 || ctx <= 2048 || cancelled) break
-                ctx = maxOf(2048, ctx / 2)
-            } while (true)
-            failures.add("${backend.label}: " + when (code) {
-                -1 -> "could not load model"
-                -2 -> "could not allocate context"
-                -9 -> "no compatible model weights offloaded"
-                else -> "unavailable"
-            })
+            status = "Loading ${file.name} on ${choice.label}…"
+            val code = Llm.load(file.absolutePath, choice, requested.coerceAtLeast(128), options, options.contextLength == 0)
+            if (cancelled) {
+                clearLoadedModel()
+                break
+            }
+            if (code == 0) {
+                val fresh = LoadedModel(file, options, choice, Llm.contextSize(), key, attempts.drop(index + 1))
+                loaded = fresh
+                activeBackend = choice.backend
+                activeBackendLabel = choice.label
+                activeContext = fresh.context
+                modelName = info?.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
+                backendReport = failures.joinToString(" · ")
+                status = if (failures.isEmpty()) "Ready" else "Using ${choice.label} after fallback"
+                return fresh
+            }
+            failures.add("${choice.label}: ${loadProblem(code)}")
         }
         backendReport = failures.joinToString(" · ")
         status = if (cancelled) "No model loaded" else "Could not load this model"
         return null
     }
 
+    private fun loadProblem(code: Int) = when (code) {
+        -1 -> "could not load model"
+        -2 -> "could not allocate a compatible context"
+        -9 -> "could not place compatible weights on each device"
+        -11 -> "driver could not open the requested Hexagon sessions"
+        else -> "unavailable"
+    }
+
     private fun clearLoadedModel() {
         Llm.unload()
         loaded = null
         activeBackend = null
+        activeBackendLabel = ""
         activeContext = 0
         modelName = null
     }
@@ -197,15 +229,100 @@ object Engine {
         status = "Unloading model…"
         set { it.copy(lastModel = "") }
         persistSettings()
+        releaseModel("No model loaded")
+    }
+
+    private fun releaseModel(message: String) {
+        loading = true
         worker.execute {
             clearLoadedModel()
             main.post {
-                status = "No model loaded"
+                status = message
                 backendReport = ""
                 statsLine = ""
                 loading = false
             }
         }
+    }
+
+    fun appVisible() { trimPending = false }
+
+    fun trimMemory(level: Int) {
+        if (!started || level < ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
+        trimPending = trimPending || level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND || memory().lowMemory
+        trimIfIdle()
+    }
+
+    private fun trimIfIdle() {
+        if (!trimPending || !ready || generating || benchmarking) return
+        trimPending = false
+        releaseModel("Model unloaded to free memory")
+    }
+
+    internal fun benchmarkModel() {
+        if (!ready || generating || benchmarking) return
+        loading = true
+        benchmarking = true
+        benchmarkRows = emptyList()
+        benchmarkMessage = "Preparing benchmark…"
+        cancelled = false
+        Llm.clearStop()
+        worker.execute {
+            val previous = checkNotNull(loaded)
+            val file = previous.file
+            val options = previous.options
+            var measured: BackendChoice? = null
+            var failed = false
+            try {
+                val bytes = store.modelParts(file).sumOf { it.length() }
+                val sessions = options.npuSessions.takeIf { it > 0 } ?: automaticNpuSessions(bytes, previous.context,
+                    kvBytesPerToken(Llm.ggufInfo(file.absolutePath), options.q8Kv))
+                clearLoadedModel()
+                for (choice in backendChoices(Backend.AUTO, sessions).filter { c -> devices.any { it.backend == c.backend } }) {
+                    if (cancelled) break
+                    benchmarkMessage = "Measuring ${choice.label}…"
+                    status = benchmarkMessage
+                    val code = Llm.load(file.absolutePath, choice, previous.context, options, automaticContext = false)
+                    val timing = if (code == 0 && Llm.contextSize() == previous.context && !cancelled) Llm.benchmark() else null
+                    if (!cancelled) {
+                        val unavailable = if (code != 0) loadProblem(code) else "could not complete the same workload"
+                        benchmarkRows = benchmarkRows + BenchmarkRow(choice, timing, unavailable)
+                    }
+                }
+                if (!cancelled) {
+                    measured = benchmarkRows.mapNotNull { row -> row.timing?.let { row.choice to it.seconds } }
+                        .minByOrNull { it.second }?.first
+                    if (measured != null) preference = previous.key to measured
+                }
+            } catch (_: Exception) {
+                failed = true
+            } finally {
+                benchmarking = false
+                val stopped = cancelled
+                cancelled = false
+                Llm.clearStop()
+                benchmarkMessage = when {
+                    stopped -> "Benchmark stopped."
+                    failed -> "Could not finish the benchmark."
+                    measured == null -> "No backend completed the benchmark."
+                    else -> "Fastest combined run for ${file.name}: ${measured.label}. Auto uses this result on the next matching load."
+                }
+                try {
+                    loadBackends(file, options, listOf(previous.choice) + previous.fallback, contextOverride = previous.key.context)
+                } catch (_: Exception) {
+                    status = "Could not restore ${file.name}."
+                } finally {
+                    main.post {
+                        loading = false
+                        trimIfIdle()
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun stopBenchmark() {
+        if (benchmarking) stop()
     }
 
     fun setProjector(model: File, projector: File?) {
@@ -396,18 +513,19 @@ object Engine {
                         }
                         val st = Llm.stats()
                         statsLine = String.format(Locale.US, "%.1f tok/s · %d tokens · %s",
-                            st.generatedTps, st.generatedTokens, current.backend.label)
+                            st.generatedTps, st.generatedTokens, current.choice.label) +
+                            if (st.reusedTokens > 0) " · ${st.reusedTokens} reused" else ""
                         break
                     }
                     if (cancelled) break
 
-                    val remaining = current.options.backend.candidates().dropWhile { it != current.backend }.drop(1)
+                    val remaining = current.fallback
                     if (rc != -7 || remaining.isEmpty()) {
                         reply = reply.withStatus(errorText(rc))
                         break
                     }
 
-                    failures.add("${current.backend.label}: decoding failed")
+                    failures.add("${current.choice.label}: decoding failed")
                     phase = "Switching backend and retrying…"
                     messages[messages.lastIndex] = Msg("assistant", "", reasoning = previousReasoning)
                     val next = loadBackends(current.file, current.options, remaining, failures)
@@ -425,7 +543,10 @@ object Engine {
                 phase = ""
                 messages[messages.lastIndex] = reply
                 store.saveChat(id, messages.toList())
-                generating = false
+                main.post {
+                    generating = false
+                    trimIfIdle()
+                }
             }
         }
     }
@@ -484,7 +605,8 @@ object Engine {
             if (isNotEmpty()) appendLine()
             appendLine("Sources")
             append(used.mapIndexed { i, src ->
-                "[${i + 1}] ${src.label}" + if (src.url.isNotEmpty()) " — ${src.url}" else ""
+                val label = src.label.lineSequence().joinToString(" ") { it.trim() }.ifBlank { src.url }
+                "[${i + 1}] $label" + if (src.url.isNotEmpty()) " — ${src.url}" else ""
             }.joinToString("\n"))
         }
     }
@@ -509,13 +631,13 @@ object Engine {
                 if (meta.id !in s.enabledDocs) continue
                 val idx = sources.size
                 sources.add(Source(meta.name))
-                docs.chunks(meta.id).forEach { passages.add(Passage(idx, it)) }
+                passages.addAll(docs.passages(meta.id, idx))
             }
         }
 
         if (s.webOn && !cancelled) {
             val links = pageLink.findAll(question).map { it.value.trimEnd('.', ',', ')', ']', ';', '!', '?') }
-                .distinct().take(s.webPages).toList()
+                .distinctBy(::pageIdentity).take(s.webPages).toList()
             if (links.isNotEmpty()) {
                 phase = "Reading linked pages…"
                 val pages = links.map { Hit(Uri.parse(it).host ?: "Linked page", it, "") }
@@ -559,14 +681,25 @@ object Engine {
 
     private fun fetchPages(hits: List<Hit>): List<String?> {
         val res = arrayOfNulls<String>(hits.size)
-        val threads = hits.mapIndexed { i, h ->
-            thread { res[i] = try { Reader.read(appCtx, h.url) } catch (_: Throwable) { null } }
+        val completed = ExecutorCompletionService<Pair<Int, String?>>(pageWorkers)
+        val tasks = hits.mapIndexed { i, hit ->
+            completed.submit { i to runCatching { Reader.read(appCtx, hit.url) }.getOrNull() }
         }
-        val end = SystemClock.elapsedRealtime() + 20_000
-        threads.forEach { t ->
-            while (t.isAlive && !cancelled && SystemClock.elapsedRealtime() < end) t.join(250)
+        try {
+            var remaining = tasks.size
+            val end = SystemClock.elapsedRealtime() + 20_000
+            while (remaining > 0 && !cancelled) {
+                val wait = minOf(200, end - SystemClock.elapsedRealtime())
+                if (wait <= 0) break
+                val finished = completed.poll(wait, TimeUnit.MILLISECONDS) ?: continue
+                val (index, body) = finished.get()
+                res[index] = body
+                remaining--
+            }
+        } finally {
+            tasks.forEach { it.cancel(true) }
         }
-        return res.toList()
+        return res.asList()
     }
 
     private fun augment(question: String, context: String) =
@@ -597,30 +730,32 @@ object Engine {
 
 /** Turns streamed UTF-8 bytes into text without ever splitting a character. */
 class Utf8Stream(private val out: (String) -> Unit) : TokenSink {
-    private var pending = ByteArray(0)
+    private var pending: ByteArray? = null
 
-    override fun onToken(utf8: ByteArray): Boolean {
-        pending += utf8
-        val n = completePrefix(pending)
-        if (n > 0) {
-            out(String(pending, 0, n, Charsets.UTF_8))
-            pending = pending.copyOfRange(n, pending.size)
+    override fun onToken(utf8: ByteArray, length: Int): Boolean {
+        val tail = pending
+        val bytes = if (tail == null) utf8 else tail.copyOf(tail.size + length).also {
+            utf8.copyInto(it, tail.size, 0, length)
         }
+        val size = length + (tail?.size ?: 0)
+        val complete = completePrefix(bytes, size)
+        if (complete > 0) out(String(bytes, 0, complete, Charsets.UTF_8))
+        pending = if (complete == size) null else bytes.copyOfRange(complete, size)
         return true
     }
 
     fun flush() {
-        if (pending.isNotEmpty()) out(String(pending, Charsets.UTF_8))
-        pending = ByteArray(0)
+        pending?.let { out(String(it, Charsets.UTF_8)) }
+        pending = null
     }
 
-    private fun completePrefix(b: ByteArray): Int {
-        var i = b.size - 1
+    private fun completePrefix(b: ByteArray, size: Int): Int {
+        var i = size - 1
         var back = 0
         while (i >= 0 && back < 4 && (b[i].toInt() and 0xC0) == 0x80) { i--; back++ }
-        if (i < 0) return b.size
+        if (i < 0) return size
         val lead = b[i].toInt() and 0xFF
         val need = when { lead >= 0xF0 -> 4; lead >= 0xE0 -> 3; lead >= 0xC0 -> 2; else -> 1 }
-        return if (b.size - i < need) i else b.size
+        return if (size - i < need) i else size
     }
 }

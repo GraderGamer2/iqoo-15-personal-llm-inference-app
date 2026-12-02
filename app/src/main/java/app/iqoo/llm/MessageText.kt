@@ -2,8 +2,10 @@ package app.iqoo.llm
 
 import android.content.ClipData
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,23 +14,34 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -49,11 +62,13 @@ import kotlinx.coroutines.withContext
 import org.commonmark.ext.gfm.tables.TableCell
 
 @Composable
-internal fun MessageText(text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyMedium) {
-    val latest by rememberUpdatedState(text)
+internal fun MessageText(text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyMedium,
+                         streaming: Boolean = false) {
+    val latest by rememberUpdatedState(text to streaming)
     val blocks by produceState(emptyList<MarkdownBlock>()) {
-        snapshotFlow { latest }.conflate().collect { current ->
-            value = withContext(Dispatchers.Default) { Markdown.parse(current) }
+        val parser = Markdown.Streaming()
+        snapshotFlow { latest }.conflate().collect { (current, ongoing) ->
+            value = withContext(Dispatchers.Default) { parser.parse(current, ongoing) }
         }
     }
     RenderBlocks(blocks, style, modifier)
@@ -61,7 +76,7 @@ internal fun MessageText(text: String, modifier: Modifier = Modifier, style: Tex
 
 @Composable
 private fun RenderBlocks(blocks: List<MarkdownBlock>, style: TextStyle, modifier: Modifier = Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         blocks.forEachIndexed { index, block ->
             key(index) {
                 when (block) {
@@ -74,7 +89,8 @@ private fun RenderBlocks(blocks: List<MarkdownBlock>, style: TextStyle, modifier
                             else -> style
                         }
                         val format = if (block.heading > 0) heading.copy(fontWeight = FontWeight.SemiBold) else heading
-                        InlineText(block.spans, format)
+                        val layout = if (block.heading > 0) Modifier.padding(top = 8.dp).semantics { heading() } else Modifier
+                        InlineText(block.spans, format, layout)
                     }
                     is MarkdownBlock.Quote -> Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -82,7 +98,10 @@ private fun RenderBlocks(blocks: List<MarkdownBlock>, style: TextStyle, modifier
                         color = MaterialTheme.colorScheme.surfaceContainerHighest,
                         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     ) {
-                        RenderBlocks(block.blocks, style, Modifier.padding(12.dp))
+                        val accent = MaterialTheme.colorScheme.outline
+                        RenderBlocks(block.blocks, style, Modifier.fillMaxWidth().drawBehind {
+                            drawLine(accent, Offset(2.dp.toPx(), 0f), Offset(2.dp.toPx(), size.height), 3.dp.toPx())
+                        }.padding(start = 15.dp, end = 12.dp, top = 10.dp, bottom = 10.dp))
                     }
                     is MarkdownBlock.Items -> RenderList(block, style)
                     is MarkdownBlock.CodeSample -> CodeSample(block, style)
@@ -97,11 +116,12 @@ private fun RenderBlocks(blocks: List<MarkdownBlock>, style: TextStyle, modifier
 @Composable
 private fun RenderList(list: MarkdownBlock.Items, style: TextStyle) {
     val start = list.start
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    val markerWidth = if (start == null) 14.dp else ((start + list.items.size).toString().length * 9 + 10).dp
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         list.items.forEachIndexed { index, item ->
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (start == null) "•" else "${start + index}.",
-                    style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(if (start == null) "•" else "${start + index}.", Modifier.width(markerWidth),
+                    style = style.copy(textAlign = TextAlign.End), color = MaterialTheme.colorScheme.primary)
                 RenderBlocks(item, style, Modifier.weight(1f))
             }
         }
@@ -141,25 +161,67 @@ private fun RenderTable(table: MarkdownBlock.Table) {
         }
     }
     val style = MaterialTheme.typography.bodySmall
-    val width = widths.fold(0.dp) { total, column -> total + column }
+    val total = widths.fold(0.dp) { sum, column -> sum + column }
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = colors.surfaceContainerLow) {
-        Column(Modifier.horizontalScroll(rememberScrollState())) {
-            val rows = listOf(table.header) + table.rows
-            rows.forEachIndexed { index, cells ->
-                if (index != 0) HorizontalDivider(Modifier.width(width))
-                val header = index == 0
-                Row(Modifier.background(if (header) colors.surfaceContainerHighest else colors.surfaceContainerLow)) {
-                    for ((column, width) in widths.withIndex()) {
-                        val cell = cells.getOrNull(column)
-                        val alignment = when (cell?.alignment) {
-                            TableCell.Alignment.CENTER -> TextAlign.Center
-                            TableCell.Alignment.RIGHT -> TextAlign.End
-                            else -> TextAlign.Start
+        BoxWithConstraints {
+            val fill = if (widths.isNotEmpty()) (maxWidth - total).coerceAtLeast(0.dp) / widths.size else 0.dp
+            Column(Modifier.horizontalScroll(rememberScrollState())) {
+                val rows = listOf(table.header) + table.rows
+                rows.forEachIndexed { index, cells ->
+                    if (index != 0) HorizontalDivider(Modifier.width(total + fill * widths.size))
+                    val header = index == 0
+                    Row(Modifier.background(if (header) colors.surfaceContainerHighest else colors.surfaceContainerLow)) {
+                        for ((column, width) in widths.withIndex()) {
+                            val cell = cells.getOrNull(column)
+                            val alignment = when (cell?.alignment) {
+                                TableCell.Alignment.CENTER -> TextAlign.Center
+                                TableCell.Alignment.RIGHT -> TextAlign.End
+                                else -> TextAlign.Start
+                            }
+                            InlineText(cell?.spans.orEmpty(),
+                                style.copy(textAlign = alignment, fontWeight = if (header) FontWeight.SemiBold else FontWeight.Normal),
+                                Modifier.width(width + fill).padding(horizontal = 10.dp, vertical = 8.dp))
                         }
-                        InlineText(cell?.spans.orEmpty(),
-                            style.copy(textAlign = alignment, fontWeight = if (header) FontWeight.SemiBold else FontWeight.Normal),
-                            Modifier.width(width).padding(horizontal = 10.dp, vertical = 8.dp))
                     }
+                }
+            }
+        }
+    }
+}
+
+private val sourceLine = Regex("""^(\[\d+]) (.+?)(?: — (https://\S+))?$""")
+
+@Composable
+internal fun ReplyDetails(text: String) {
+    val (notes, sources) = remember(text) {
+        val lines = text.lines()
+        val heading = lines.indexOf("Sources")
+        val sourceRows = if (heading >= 0) lines.drop(heading + 1) else emptyList()
+        val entries = sourceRows.mapNotNull { line -> sourceLine.matchEntire(line) }
+        if (entries.isNotEmpty() && entries.size == sourceRows.size) lines.take(heading).joinToString("\n") to entries
+        else text to emptyList()
+    }
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.bodySmall
+    if (sources.isEmpty()) {
+        MessageText(notes, style = style)
+        return
+    }
+    if (notes.isNotBlank()) Text(notes, style = style, color = colors.onSurfaceVariant)
+    var expanded by rememberSaveable(text) { mutableStateOf(false) }
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = colors.surfaceContainerLow) {
+        Column {
+            Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Sources (${sources.size})", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    if (expanded) "Hide sources" else "Show sources")
+            }
+            if (expanded) Column(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (source in sources) {
+                    val (number, title, url) = source.destructured
+                    InlineText(remember(source) { listOf(MarkdownSpan("$number $title", url = url.ifEmpty { null })) }, style)
                 }
             }
         }

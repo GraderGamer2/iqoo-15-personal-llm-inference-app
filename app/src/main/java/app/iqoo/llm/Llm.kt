@@ -1,7 +1,7 @@
 package app.iqoo.llm
 
-/** Receives generated UTF-8 chunks. A character may span chunks. Return false to stop. */
-fun interface TokenSink { fun onToken(utf8: ByteArray): Boolean }
+/** Read only the stated byte count during the callback. A character may span calls. */
+fun interface TokenSink { fun onToken(utf8: ByteArray, length: Int): Boolean }
 
 enum class Backend(val id: Int, val label: String) {
     AUTO(-1, "Auto"), NPU(2, "NPU"), GPU(1, "GPU"), CPU(0, "CPU");
@@ -24,7 +24,7 @@ data class FormattedPrompt(val text: String, val assistantPrefix: String, val th
 data class Stats(
     val promptTokens: Int, val promptTps: Float,
     val generatedTokens: Int, val generatedTps: Float,
-    val contextUsed: Int,
+    val contextUsed: Int, val reusedTokens: Int,
 )
 
 internal const val REPLY_LIMIT = 1
@@ -38,7 +38,8 @@ object Llm {
     private external fun nativeInit(libDir: ByteArray): Int
     private external fun nativeDevices(): ByteArray
     private external fun nativeLoad(path: ByteArray, backend: Int, nCtx: Int, nThreads: Int, nBatch: Int,
-                                    flashAttn: Boolean, kvType: Int, useMmap: Boolean): Int
+                                    flashAttn: Boolean, kvType: Int, useMmap: Boolean, sessions: Int,
+                                    automaticContext: Boolean): Int
     private external fun nativeUnload()
     private external fun nativeStop(stop: Boolean)
     private external fun nativeContextSize(): Int
@@ -49,6 +50,7 @@ object Llm {
     private external fun nativeCountTokens(text: ByteArray): Int
     private external fun nativeGgufInfo(path: ByteArray): ByteArray?
     private external fun nativeStats(): FloatArray
+    private external fun nativeBenchmark(): FloatArray?
     private external fun nativeLoadProjector(path: ByteArray, threads: Int): Boolean
     private external fun nativeGenerate(prompt: ByteArray, maxReply: Int, maxReasoning: Int, sink: TokenSink,
                                         pixels: ByteArray?, width: Int, height: Int): Int
@@ -65,9 +67,9 @@ object Llm {
     }.toList()
 
     /** 0 = ok; -1 model failed to load; -2 context failed; -3 no GPU device; -4 no NPU device. */
-    fun load(path: String, backend: Backend, nCtx: Int, nThreads: Int, nBatch: Int,
-             flashAttn: Boolean, q8KvCache: Boolean, useMmap: Boolean): Int =
-        nativeLoad(path.toByteArray(), backend.id, nCtx, nThreads, nBatch, flashAttn, if (q8KvCache) 1 else 0, useMmap)
+    internal fun load(path: String, choice: BackendChoice, nCtx: Int, options: Settings, automaticContext: Boolean): Int =
+        nativeLoad(path.toByteArray(), choice.backend.id, nCtx, options.threads, minOf(options.batch, nCtx),
+            options.flashAttn, if (options.q8Kv) 1 else 0, options.mmap, choice.sessions, automaticContext)
 
     fun unload() = nativeUnload()
     fun stop() = nativeStop(true)
@@ -98,7 +100,10 @@ object Llm {
             l[4].toIntOrNull() ?: 0)
     }
 
-    fun stats(): Stats = nativeStats().let { Stats(it[0].toInt(), it[1], it[2].toInt(), it[3], it[4].toInt()) }
+    fun stats(): Stats = nativeStats().let { Stats(it[0].toInt(), it[1], it[2].toInt(), it[3], it[4].toInt(), it[5].toInt()) }
+    internal fun benchmark(): BenchmarkTiming? = nativeBenchmark()?.let {
+        BenchmarkTiming(it[0].toInt(), it[1], it[2].toInt(), it[3])
+    }
     fun loadProjector(path: String, threads: Int) = nativeLoadProjector(path.toByteArray(), threads)
 
     /** Shares KV for matching prefixes. Returns the stop reason, or a negative error. */
