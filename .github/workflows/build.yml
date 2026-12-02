@@ -5,6 +5,7 @@ name: Build app
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: ['native/**', 'app/**', '*.kts', 'gradle.properties', '.github/workflows/build.yml']
 
 env:
@@ -30,37 +31,14 @@ jobs:
         working-directory: external/llama.cpp
         run: |
           cp -r "$GITHUB_WORKSPACE/native/jni" iqoo_jni
+          cp "$GITHUB_WORKSPACE/native/build-android.sh" .
           echo 'add_subdirectory(iqoo_jni)' >> CMakeLists.txt
           cp docs/backend/snapdragon/CMakeUserPresets.json .
 
       - name: Build in the Snapdragon toolchain container
         run: |
           docker run --rm --platform linux/amd64 \
-            -v "$PWD/external/llama.cpp:/workspace" -w /workspace "$TOOLCHAIN_IMAGE" \
-            bash -lc '
-              set -euo pipefail
-              cmake --preset arm64-android-snapdragon-release -B build \
-                -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
-                -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF
-              cmake --build build -j"$(nproc)"
-              cmake --install build --prefix /workspace/pkg
-
-              mkdir -p out/arm64-v8a
-              cp pkg/lib/*.so out/arm64-v8a/
-              NDKBIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
-              for f in out/arm64-v8a/*.so; do
-                case "$f" in *htp*) ;; *) "$NDKBIN/llvm-strip" --strip-unneeded "$f" ;; esac
-              done
-
-              echo "== libraries =="; ls -l out/arm64-v8a
-              echo "== JNI exports (expect 13) =="
-              "$NDKBIN/llvm-nm" -D --defined-only out/arm64-v8a/libiqoo_llm.so | grep -c Java_app_iqoo_llm_Llm_ | tee /tmp/n
-              test "$(cat /tmp/n)" -ge 13
-              echo "== Hexagon skeleton for Snapdragon 8 Elite Gen 5 (v81) =="
-              ls out/arm64-v8a/libggml-htp-v81.so
-              echo "== logging library linked into the bridge (expect none) =="
-              "$NDKBIN/llvm-readelf" -d out/arm64-v8a/libiqoo_llm.so | grep -i "liblog" && exit 1 || echo none
-            '
+            -v "$PWD/external/llama.cpp:/workspace" -w /workspace "$TOOLCHAIN_IMAGE" bash ./build-android.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -91,7 +69,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: current
+          gradle-version: '9.3.1'
 
       - name: Signing key
         env:
@@ -105,7 +83,7 @@ jobs:
             PASS="temporary-key-pass"
             keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storepass "$PASS" -keypass "$PASS" \
               -alias app -dname "CN=nkz Inference" -keyalg RSA -keysize 3072 -validity 36500
-            echo "::warning::No KEYSTORE_B64 secret set, so this APK is signed with a temporary key. Uninstall the previous build before installing a new one."
+            echo "::warning::This APK uses a temporary signing key. In-place updates require the original signing certificate."
           fi
           echo "KS_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           echo "KS_PASS=$PASS" >> "$GITHUB_ENV"
@@ -114,23 +92,28 @@ jobs:
       - name: Build release APK (retries only on download errors)
         shell: bash
         run: |
-          # Maven Central sometimes answers GitHub's shared IPs with "429 Too Many Requests".
-          # That is not a code problem, so wait and try again. Real build errors fail immediately.
+          set -o pipefail
           for attempt in 1 2 3 4 5; do
             if gradle :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log; then exit 0; fi
-            if ! grep -qE "status code 429|Could not GET|Could not resolve|Read timed out|Connection reset" build.log; then exit 1; fi
+            if ! grep -qE "status code (429|50[0234])|Read timed out|Connection reset|Temporary failure in name resolution" build.log; then exit 1; fi
+            if [ "$attempt" -eq 5 ]; then exit 1; fi
             echo "::warning::Dependency download failed (attempt $attempt of 5). Retrying in $((attempt * 45)) seconds."
             sleep $((attempt * 45))
           done
           exit 1
 
-      - name: Report APK size and permissions
+      - name: Verify APK libraries and permissions
         run: |
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
           ls -l "$APK"
-          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
-          echo "== permissions (expect none) =="
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -1)
+          APKSIGNER=$(dirname "$AAPT2")/apksigner
+          "$APKSIGNER" verify "$APK"
           "$AAPT2" dump permissions "$APK"
+          libraries=$(unzip -Z1 "$APK" | awk '/^lib\//')
+          echo "$libraries"
+          test "$(printf '%s\n' "$libraries" | grep 'libggml-htp-v')" = "lib/arm64-v8a/libggml-htp-v81.so"
+          test -z "$(printf '%s\n' "$libraries" | grep -v '^lib/arm64-v8a/')"
 
       - uses: actions/upload-artifact@v4
         with:

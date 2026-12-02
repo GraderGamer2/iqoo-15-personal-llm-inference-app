@@ -14,6 +14,7 @@
 
         <!-- Vendor OpenCL driver (Adreno GPU backend). Optional: the app falls back to CPU without it. -->
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
 
         <activity
             android:name=".MainActivity"

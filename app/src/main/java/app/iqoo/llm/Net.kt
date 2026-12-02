@@ -55,9 +55,10 @@ object Net {
         var current = url
         var m = method
         var b = body
+        var requestHeaders = headers
         for (hop in 0..5) {
             val u = URL(current)
-            if (u.protocol != "https" && u.protocol != "http") throw IOException("Unsupported link")
+            if (u.protocol != "https") throw IOException("Only HTTPS pages are supported")
             if (checkHosts && !isSafeHost(u.host)) throw IOException("Blocked address")
             val c = u.openConnection() as HttpURLConnection
             try {
@@ -66,15 +67,22 @@ object Net {
                 c.readTimeout = timeoutMs
                 c.requestMethod = m
                 c.setRequestProperty("User-Agent", APP_UA)
-                headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
-                if (b != null) {
+                requestHeaders.forEach { (k, v) -> c.setRequestProperty(k, v) }
+                b?.let { data ->
                     c.doOutput = true
-                    c.outputStream.use { it.write(b!!) }
+                    c.outputStream.use { it.write(data) }
                 }
                 val code = c.responseCode
                 if (code in 301..308 && code != 304) {
                     val loc = c.getHeaderField("Location") ?: throw IOException("Bad redirect")
-                    current = URL(u, loc).toString()
+                    val target = URL(u, loc)
+                    if (target.host != u.host || target.port != u.port || target.protocol != u.protocol) {
+                        // API credentials and POST bodies are scoped to the configured provider.
+                        requestHeaders = requestHeaders.filterKeys { it.equals("Accept", ignoreCase = true) }
+                        m = "GET"
+                        b = null
+                    }
+                    current = target.toString()
                     if (code == 301 || code == 302 || code == 303) { m = "GET"; b = null }
                     continue
                 }
@@ -121,8 +129,8 @@ object Html {
         return Regex("&(#x?[0-9a-fA-F]+|[a-zA-Z]+);").replace(s) { m ->
             val e = m.groupValues[1]
             when {
-                e.startsWith("#x") || e.startsWith("#X") -> e.substring(2).toIntOrNull(16)?.let { String(Character.toChars(it)) } ?: m.value
-                e.startsWith("#") -> e.substring(1).toIntOrNull()?.let { String(Character.toChars(it)) } ?: m.value
+                e.startsWith("#x", ignoreCase = true) -> decodePoint(e.substring(2).toIntOrNull(16)) ?: m.value
+                e.startsWith("#") -> decodePoint(e.substring(1).toIntOrNull()) ?: m.value
                 else -> when (e) {
                     "amp" -> "&"; "lt" -> "<"; "gt" -> ">"; "quot" -> "\""; "apos" -> "'"; "nbsp" -> " "
                     "ndash" -> "–"; "mdash" -> "—"; "hellip" -> "…"; "rsquo" -> "’"; "lsquo" -> "‘"
@@ -132,4 +140,7 @@ object Html {
             }
         }
     }
+
+    private fun decodePoint(point: Int?): String? = point?.takeIf { Character.isValidCodePoint(it) &&
+        it !in 0xD800..0xDFFF }?.let { String(Character.toChars(it)) }
 }

@@ -3,7 +3,10 @@
 // All strings cross the JNI boundary as UTF-8 byte arrays (JNI's own string
 // encoding cannot carry emoji or other supplementary characters safely).
 #include <jni.h>
+#include <dlfcn.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -14,10 +17,14 @@
 #include <vector>
 
 #include "llama.h"
+#include "llama-model.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "gguf.h"
 #include "chat.h"
+#include "log.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 namespace {
 
@@ -28,9 +35,13 @@ struct State {
     const llama_vocab *      vocab = nullptr;
     llama_batch_ext *        batch = nullptr;
     common_chat_templates_ptr tmpls;
+    std::unique_ptr<mtmd_context, decltype(&mtmd_free)> vision{nullptr, mtmd_free};
+    std::string projectorPath;
+    std::vector<std::string> outputMarkers;
     std::vector<llama_token> cache;  // tokens currently held in the KV cache (sequence 0)
     int nBatch = 512;
     int nCtx   = 0;
+    int ctxUsed = 0;
 
     // sampling settings
     float    temp = 0.7f, topP = 0.95f, minP = 0.05f, repeat = 1.1f;
@@ -43,9 +54,26 @@ struct State {
 
 State g;
 std::atomic<bool> g_stop{false};
+bool htpReady = false;
 
 void noLog(ggml_log_level, const char *, void *) {}
 bool abortCb(void *) { return g_stop.load(); }
+
+int deviceBackend(ggml_backend_dev_t dev) {
+    const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    if (std::strcmp(reg, "HTP") == 0) return 2;
+    if (std::strcmp(reg, "OpenCL") == 0) return 1;
+    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ? 0 : -1;
+}
+
+ggml_backend_dev_t findDevice(int backend) {
+    const size_t n = ggml_backend_dev_count();
+    for (size_t i = 0; i < n; i++) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (deviceBackend(dev) == backend) return dev;
+    }
+    return nullptr;
+}
 
 std::string toStr(JNIEnv * env, jbyteArray a) {
     if (!a) return {};
@@ -88,11 +116,16 @@ void unloadAll() {
     if (g.smpl)  { llama_sampler_free(g.smpl);   g.smpl  = nullptr; }
     if (g.batch) { llama_batch_ext_free(g.batch); g.batch = nullptr; }
     g.tmpls.reset();
+    g.vision.reset();
+    g.projectorPath.clear();
+    g.outputMarkers.clear();
     if (g.ctx)   { llama_free(g.ctx);            g.ctx   = nullptr; }
     if (g.model) { llama_model_free(g.model);    g.model = nullptr; }
     g.vocab = nullptr;
     g.cache.clear();
     g.nCtx = 0;
+    g.ctxUsed = 0;
+    g.promptTokens = g.promptTps = g.genTokens = g.genTps = 0;
 }
 
 std::vector<llama_token> tokenize(const std::string & text, bool addSpecial) {
@@ -114,25 +147,55 @@ extern "C" {
 
 // ---- lifecycle -------------------------------------------------------------
 
-JNIEXPORT jboolean JNICALL Java_app_iqoo_llm_Llm_nativeInit(JNIEnv * env, jobject, jbyteArray libDir) {
+JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeInit(JNIEnv * env, jobject, jbyteArray libDir) {
     const std::string dir = toStr(env, libDir);
-    // FastRPC looks here for the Hexagon (HTP) skeleton libraries.
-    setenv("ADSP_LIBRARY_PATH", dir.c_str(), 1);
     llama_log_set(noLog, nullptr);
     ggml_log_set(noLog, nullptr);
+    common_log_set_verbosity_thold(-1);
+    mtmd_helper_log_set(noLog, nullptr);
+
+    // Register the CPU first. Optional vendor libraries never prevent the bridge from loading.
+    if (!ggml_backend_load((dir + "/libggml-cpu.so").c_str()) || !findDevice(0)) return -1;
     llama_backend_init();
-    return JNI_TRUE;
+    ggml_backend_load((dir + "/libggml-opencl.so").c_str());
+
+    // The SM8850 APK carries only v81. Some FastRPC versions fail the architecture query,
+    // in which case upstream would otherwise try its default v73 skeleton.
+    if (access((dir + "/libggml-htp-v81.so").c_str(), R_OK) != 0) return 1;
+    setenv("GGML_HEXAGON_ARCH", "81", 1);
+    setenv("GGML_HEXAGON_LIBHTP_DIR", dir.c_str(), 1);
+    setenv("ADSP_LIBRARY_PATH", dir.c_str(), 1);
+    setenv("CDSP_LIBRARY_PATH", dir.c_str(), 1);
+
+    // This uses the public library granted by Android's manifest/firmware.
+    void * rpc = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+    if (!rpc) return 2;
+    const auto reg = ggml_backend_load((dir + "/libggml-hexagon.so").c_str());
+    dlclose(rpc);
+    auto * dev = reg ? findDevice(2) : nullptr;
+    if (!dev) return 3;
+    try {
+        auto * probe = ggml_backend_dev_init(dev, nullptr);
+        if (!probe) return 4;
+        ggml_backend_free(probe);
+        htpReady = true;
+    } catch (const std::exception &) {
+        return 4;
+    }
+    return 0;
 }
 
-// Lines of "name|type|description"; type: 0 cpu, 1 gpu, 2 igpu, 3 accel.
+// Lines of "backend id|name|description". Hexagon reports a GGML GPU type, so use its registry.
 JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeDevices(JNIEnv * env, jobject) {
     std::string out;
     const size_t n = ggml_backend_dev_count();
     for (size_t i = 0; i < n; i++) {
         ggml_backend_dev_t d = ggml_backend_dev_get(i);
-        out += ggml_backend_dev_name(d);
+        const int backend = deviceBackend(d);
+        if (backend < 0 || (backend == 2 && !htpReady)) continue;
+        out += std::to_string(backend);
         out += '|';
-        out += std::to_string((int) ggml_backend_dev_type(d));
+        out += ggml_backend_dev_name(d);
         out += '|';
         out += ggml_backend_dev_description(d);
         out += '\n';
@@ -141,40 +204,35 @@ JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeDevices(JNIEnv * env, j
 }
 
 // backend: 0 = CPU, 1 = Adreno GPU (OpenCL), 2 = Hexagon NPU (HTP)
-// returns 0 on success; -1 model failed; -2 context failed; -3 no GPU device; -4 no NPU device
+// -1 model failed, -2 context failed, -3 no GPU, -4 no NPU, -9 no weights offloaded.
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
         JNIEnv * env, jobject, jbyteArray path, jint backend, jint nCtx, jint nThreads,
-        jint nBatch, jboolean flashAttn, jint kvType, jboolean useMmap) {
+        jint nBatch, jboolean flashAttn, jint kvType, jboolean useMmap) try {
     unloadAll();
-    g_stop = false;
     const std::string p = toStr(env, path);
 
     llama_model_params mp = llama_model_default_params();
     mp.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-    ggml_backend_dev_t devs[2] = { nullptr, nullptr };
-    if (backend == 0) {
-        mp.n_gpu_layers = 0;
-        mp.devices      = devs;  // empty list: no accelerator devices at all
-    } else {
-        ggml_backend_dev_t pick = nullptr;
-        const size_t n = ggml_backend_dev_count();
-        for (size_t i = 0; i < n && !pick; i++) {
-            ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            const char * nm = ggml_backend_dev_name(d);
-            const auto   ty = ggml_backend_dev_type(d);
-            const bool isHtp = std::strncmp(nm, "HTP", 3) == 0;
-            if (backend == 2 && isHtp) pick = d;
-            if (backend == 1 && !isHtp &&
-                (ty == GGML_BACKEND_DEVICE_TYPE_GPU || ty == GGML_BACKEND_DEVICE_TYPE_IGPU)) pick = d;
-        }
+    ggml_backend_dev_t pick = nullptr;
+    if (backend != 0) {
+        pick = (backend == 2 && !htpReady) ? nullptr : findDevice(backend);
         if (!pick) return backend == 1 ? -3 : -4;
-        devs[0]         = pick;
-        mp.devices      = devs;
-        mp.n_gpu_layers = 999;
     }
+    ggml_backend_dev_t devs[] = { pick, nullptr };
+    mp.devices = devs;
+    mp.n_gpu_layers = pick ? 999 : 0;
 
     g.model = llama_model_load_from_file(p.c_str(), mp);
     if (!g.model) return -1;
+    if (pick) {
+        const auto & tensors = llama_internal_get_tensor_map(g.model);
+        const bool offloaded = std::any_of(tensors.begin(), tensors.end(), [pick](const auto & entry) {
+            const auto * tensor = entry.second;
+            return tensor->buffer && ggml_n_dims(tensor) > 1 &&
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer)) == pick;
+        });
+        if (!offloaded) { unloadAll(); return -9; }
+    }
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = (uint32_t) nCtx;
@@ -182,7 +240,10 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
     cp.n_ubatch        = (uint32_t) nBatch;
     cp.n_threads       = nThreads;
     cp.n_threads_batch = nThreads;
-    cp.flash_attn_type = (flashAttn || kvType == 1) ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cp.flash_attn_type = kvType == 1 ? LLAMA_FLASH_ATTN_TYPE_ENABLED
+        : flashAttn ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cp.offload_kqv = pick != nullptr;
+    cp.op_offload = pick != nullptr;
     if (kvType == 1) { cp.type_k = GGML_TYPE_Q8_0; cp.type_v = GGML_TYPE_Q8_0; }
 
     g.ctx = llama_init_from_model(g.model, cp);
@@ -192,20 +253,25 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
     g.nBatch = nBatch;
     g.nCtx   = (int) llama_n_ctx(g.ctx);
     g.batch  = llama_batch_ext_init(g.ctx);
+    if (!g.batch) { unloadAll(); return -2; }
     llama_set_abort_callback(g.ctx, abortCb, nullptr);
     try { g.tmpls = common_chat_templates_init(g.model, ""); } catch (...) { g.tmpls.reset(); }
     rebuildSampler();
     return 0;
+} catch (const std::exception &) {
+    unloadAll();
+    return -2;
 }
 
 JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeUnload(JNIEnv *, jobject) { unloadAll(); }
-JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeStop(JNIEnv *, jobject) { g_stop = true; }
+JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeStop(JNIEnv *, jobject, jboolean stop) { g_stop = stop; }
 
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeContextSize(JNIEnv *, jobject) { return g.nCtx; }
 
 JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeReset(JNIEnv *, jobject) {
     if (g.ctx) llama_memory_clear(llama_get_memory(g.ctx), false);
     g.cache.clear();
+    g.ctxUsed = 0;
 }
 
 JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeSetSampling(
@@ -219,8 +285,8 @@ JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeSetSampling(
 
 // ---- helpers for the app ----------------------------------------------------
 
-// roles[i] / contents[i] are UTF-8 byte arrays. Returns the formatted prompt, or null.
-JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
+// Returns the prompt, its assistant prefix, and the template's reasoning delimiters.
+JNIEXPORT jobjectArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
         JNIEnv * env, jobject, jobjectArray roles, jobjectArray contents, jboolean thinking) {
     if (!g.tmpls) return nullptr;
     try {
@@ -228,6 +294,7 @@ JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
         in.use_jinja = true;
         in.add_generation_prompt = true;
         in.enable_thinking = thinking;
+        in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
         const jsize n = env->GetArrayLength(roles);
         for (jsize i = 0; i < n; i++) {
             jbyteArray r = (jbyteArray) env->GetObjectArrayElement(roles, i);
@@ -239,8 +306,26 @@ JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
             env->DeleteLocalRef(r);
             env->DeleteLocalRef(c);
         }
-        const common_chat_params out = common_chat_templates_apply(g.tmpls.get(), in);
-        return toBytes(env, out.prompt.str());
+        const auto out = common_chat_templates_apply(g.tmpls.get(), in);
+        g.outputMarkers = {"<think>", "</think>", "<analysis>", "</analysis>",
+            "<|start|>", "<|channel|>", "<|message|>", "<|end|>"};
+        g.outputMarkers.push_back(out.thinking_start_tag);
+        g.outputMarkers.insert(g.outputMarkers.end(), out.thinking_end_tags.begin(), out.thinking_end_tags.end());
+
+        std::vector<std::string> fields = {out.prompt.str(), out.generation_prompt, out.thinking_start_tag};
+        fields.insert(fields.end(), out.thinking_end_tags.begin(), out.thinking_end_tags.end());
+        jclass bytes = env->FindClass("[B");
+        if (!bytes) return nullptr;
+        auto result = env->NewObjectArray((jsize) fields.size(), bytes, nullptr);
+        env->DeleteLocalRef(bytes);
+        if (!result) return nullptr;
+        for (size_t i = 0; i < fields.size(); i++) {
+            auto field = toBytes(env, fields[i]);
+            if (!field) return nullptr;
+            env->SetObjectArrayElement(result, (jsize) i, field);
+            env->DeleteLocalRef(field);
+        }
+        return result;
     } catch (const std::exception &) {
         return nullptr;
     }
@@ -251,7 +336,29 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeCountTokens(JNIEnv * env, job
     return (jint) tokenize(toStr(env, text), false).size();
 }
 
-// Returns "name\narch\ncontext_length\n" for a GGUF file without loading it, or null.
+JNIEXPORT jboolean JNICALL Java_app_iqoo_llm_Llm_nativeLoadProjector(
+        JNIEnv * env, jobject, jbyteArray path, jint threads) try {
+    if (!g.model) return JNI_FALSE;
+    const auto file = toStr(env, path);
+    if (g.vision && g.projectorPath == file) return JNI_TRUE;
+    g.vision.reset();
+    auto params = mtmd_context_params_default();
+    params.use_gpu = false;
+    params.n_threads = threads;
+    params.warmup = false;
+    g.vision.reset(mtmd_init_from_file(file.c_str(), g.model, params));
+    if (!g.vision || !mtmd_support_vision(g.vision.get())) {
+        g.vision.reset();
+        return JNI_FALSE;
+    }
+    g.projectorPath = file;
+    return JNI_TRUE;
+} catch (const std::exception &) {
+    g.vision.reset();
+    return JNI_FALSE;
+}
+
+// Returns name, architecture, trained context, FP16 KV bytes per token, and split count.
 JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeGgufInfo(JNIEnv * env, jobject, jbyteArray path) {
     const std::string p = toStr(env, path);
     gguf_init_params ip{ /*no_alloc=*/true, /*ctx=*/nullptr };
@@ -264,22 +371,36 @@ JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeGgufInfo(JNIEnv * env, 
     };
     const std::string name = str("general.name");
     const std::string arch = str("general.architecture");
-    uint64_t ctxLen = 0;
-    if (!arch.empty()) {
-        const int64_t k = gguf_find_key(gc, (arch + ".context_length").c_str());
-        if (k >= 0) {
-            const gguf_type t = gguf_get_kv_type(gc, k);
-            if (t == GGUF_TYPE_UINT32) ctxLen = gguf_get_val_u32(gc, k);
-            else if (t == GGUF_TYPE_UINT64) ctxLen = gguf_get_val_u64(gc, k);
+    auto number = [&](const std::string & key) -> uint64_t {
+        const int64_t k = gguf_find_key(gc, key.c_str());
+        if (k < 0) return 0;
+        switch (gguf_get_kv_type(gc, k)) {
+            case GGUF_TYPE_UINT16: return gguf_get_val_u16(gc, k);
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(gc, k);
+            case GGUF_TYPE_UINT64: return gguf_get_val_u64(gc, k);
+            default: return 0;
         }
-    }
+    };
+    const uint64_t ctxLen = number(arch + ".context_length");
+    const uint64_t layers = number(arch + ".block_count");
+    const uint64_t heads = number(arch + ".attention.head_count");
+    const uint64_t kvHeads = number(arch + ".attention.head_count_kv");
+    const uint64_t embd = number(arch + ".embedding_length");
+    const uint64_t headDim = heads ? embd / heads : 0;
+    const uint64_t keyDim = number(arch + ".attention.key_length");
+    const uint64_t valueDim = number(arch + ".attention.value_length");
+    const uint64_t splitCount = number("split.count");
+    // Count all layers when metadata describes a mix of attention and recurrent layers.
+    const uint64_t bytesPerToken = 2 * layers * (kvHeads ? kvHeads : heads) *
+        ((keyDim ? keyDim : headDim) + (valueDim ? valueDim : headDim));
     gguf_free(gc);
-    return toBytes(env, name + "\n" + arch + "\n" + std::to_string(ctxLen) + "\n");
+    return toBytes(env, name + "\n" + arch + "\n" + std::to_string(ctxLen) + "\n" +
+        std::to_string(bytesPerToken) + "\n" + std::to_string(splitCount));
 }
 
 // {promptTokens, promptTokensPerSec, generatedTokens, generatedTokensPerSec, contextUsed}
 JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeStats(JNIEnv * env, jobject) {
-    jfloat v[5] = { g.promptTokens, g.promptTps, g.genTokens, g.genTps, (jfloat) g.cache.size() };
+    jfloat v[5] = { g.promptTokens, g.promptTps, g.genTokens, g.genTps, (jfloat) g.ctxUsed };
     jfloatArray a = env->NewFloatArray(5);
     if (a) env->SetFloatArrayRegion(a, 0, 5, v);
     return a;
@@ -291,10 +412,11 @@ JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeStats(JNIEnv * env, jo
 // returns generated token count (>= 0) or: -1 not loaded, -5 prompt too long,
 //         -6 aborted while reading the prompt, -7 decode failure, -8 callback threw.
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
-        JNIEnv * env, jobject, jbyteArray promptBytes, jint maxTokens, jobject sink) {
+        JNIEnv * env, jobject, jbyteArray promptBytes, jint maxTokens, jobject sink,
+        jbyteArray pixels, jint width, jint height) try {
     if (!g.ctx || !g.model || !g.batch) return -1;
-    g_stop = false;
     g.promptTokens = g.promptTps = g.genTokens = g.genTps = 0;
+    if (g_stop.load()) return -6;
 
     const std::string prompt = toStr(env, promptBytes);
     bool addSpecial = llama_vocab_get_add_bos(g.vocab);
@@ -303,16 +425,36 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         const char * bt = llama_vocab_get_text(g.vocab, bos);
         if (bt && *bt && prompt.rfind(bt, 0) == 0) addSpecial = false;  // template already starts with BOS
     }
-    std::vector<llama_token> toks = tokenize(prompt, addSpecial);
-    const int nPrompt = (int) toks.size();
+    const auto toks = tokenize(prompt, addSpecial);
+    const bool hasImage = pixels != nullptr;
+    int nPrompt = (int) toks.size();
+    std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks{nullptr, mtmd_input_chunks_free};
+    if (hasImage) {
+        if (!g.vision || width <= 0 || height <= 0 || width > 1024 || height > 1024 ||
+                env->GetArrayLength(pixels) != width * height * 3) return -10;
+        const auto rgb = toStr(env, pixels);
+        std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)> bitmap{
+            mtmd_bitmap_init(width, height, reinterpret_cast<const unsigned char *>(rgb.data())),
+            mtmd_bitmap_free};
+        if (!bitmap) return -10;
+        chunks.reset(mtmd_input_chunks_init());
+        mtmd_input_text input{};
+        input.text = prompt.c_str();
+        input.text_len = prompt.size();
+        input.add_special = addSpecial;
+        input.parse_special = true;
+        const mtmd_bitmap * images[] = {bitmap.get()};
+        if (mtmd_tokenize(g.vision.get(), chunks.get(), &input, images, 1) != 0) return -10;
+        nPrompt = (int) mtmd_helper_get_n_tokens(chunks.get());
+    }
     if (nPrompt < 1 || nPrompt >= g.nCtx - 1) return -5;
-    int budget = maxTokens;
-    if (budget <= 0 || nPrompt + budget > g.nCtx) budget = g.nCtx - nPrompt - 1;
+    const int capacity = g.nCtx - nPrompt - 1;
+    const int budget = maxTokens > 0 ? std::min(capacity, (int) maxTokens) : capacity;
     if (budget <= 0) return -5;
 
     // reuse the longest shared prefix with what is already in the KV cache
     size_t common = 0;
-    while (common < g.cache.size() && common < toks.size() && g.cache[common] == toks[common]) common++;
+    while (!hasImage && common < g.cache.size() && common < toks.size() && g.cache[common] == toks[common]) common++;
     if (common == toks.size()) common--;  // always re-decode the last prompt token to get logits
     llama_memory_t mem = llama_get_memory(g.ctx);
     if (common == 0 || !llama_memory_seq_rm(mem, 0, (llama_pos) common, -1)) {
@@ -323,7 +465,12 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
 
     // ---- prompt processing ----
     const int64_t t0 = nowUs();
-    for (size_t i = common; i < toks.size(); ) {
+    llama_pos nextPos = nPrompt;
+    if (hasImage && mtmd_helper_eval_chunks(g.vision.get(), g.ctx, chunks.get(), 0, 0, g.nBatch, true, &nextPos) != 0) {
+        llama_memory_clear(mem, false);
+        return g_stop.load() ? -6 : -7;
+    }
+    for (size_t i = common; !hasImage && i < toks.size(); ) {
         const size_t end = std::min(toks.size(), i + (size_t) g.nBatch);
         llama_batch_ext_clear(g.batch);
         for (size_t j = i; j < end; j++) {
@@ -342,8 +489,9 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         if (g_stop.load()) return -6;
     }
     const int64_t t1 = nowUs();
-    g.promptTokens = (float) (toks.size() - common);
+    g.promptTokens = (float) (nPrompt - common);
     g.promptTps    = t1 > t0 ? g.promptTokens * 1e6f / (float) (t1 - t0) : 0.0f;
+    g.ctxUsed = nPrompt;
 
     // ---- generation ----
     jclass    cls = env->GetObjectClass(sink);
@@ -363,22 +511,17 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         if (llama_vocab_is_eog(g.vocab, tok)) break;
 
         std::string piece;
-        int32_t n = llama_token_to_piece(g.vocab, tok, buf, (int32_t) sizeof(buf), 0, false);
+        int32_t n = llama_token_to_piece(g.vocab, tok, buf, (int32_t) sizeof(buf), 0, true);
         if (n >= 0) piece.assign(buf, (size_t) n);
         else {
             piece.resize((size_t) -n);
-            n = llama_token_to_piece(g.vocab, tok, &piece[0], (int32_t) piece.size(), 0, false);
+            n = llama_token_to_piece(g.vocab, tok, &piece[0], (int32_t) piece.size(), 0, true);
             piece.resize(n > 0 ? (size_t) n : 0);
         }
 
-        jbyteArray arr = toBytes(env, piece);
-        const jboolean keepGoing = env->CallBooleanMethod(sink, mid, arr);
-        env->DeleteLocalRef(arr);
-        if (env->ExceptionCheck()) return -8;
-
         llama_batch_ext_clear(g.batch);
         const int32_t idx = llama_batch_ext_add_token(g.batch, 0, tok);
-        llama_pos pos = (llama_pos) g.cache.size();
+        const llama_pos pos = nextPos++;
         llama_batch_ext_set_pos(g.batch, idx, &pos);
         llama_batch_ext_set_output_logits(g.batch, idx, true);
         if (llama_process(g.ctx, LLAMA_PROCESS_TYPE_DECODE, g.batch) != 0) {
@@ -386,14 +529,30 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
             llama_memory_clear(mem, false);
             return g_stop.load() ? produced : -7;
         }
-        g.cache.push_back(tok);
+        if (!hasImage) g.cache.push_back(tok);
+        ++g.ctxUsed;
         produced++;
-        if (!keepGoing) break;
+        if (llama_vocab_is_control(g.vocab, tok) && !piece.empty() &&
+                std::none_of(g.outputMarkers.begin(), g.outputMarkers.end(), [&](const auto & marker) {
+                    return marker.find(piece) != std::string::npos;
+                })) continue;
+        if (!piece.empty()) {
+            jbyteArray arr = toBytes(env, piece);
+            if (!arr) return -8;
+            const jboolean keepGoing = env->CallBooleanMethod(sink, mid, arr);
+            env->DeleteLocalRef(arr);
+            if (env->ExceptionCheck()) return -8;
+            if (!keepGoing) break;
+        }
     }
     const int64_t g1 = nowUs();
     g.genTokens = (float) produced;
     g.genTps    = g1 > g0 ? (float) produced * 1e6f / (float) (g1 - g0) : 0.0f;
     return produced;
+} catch (const std::exception &) {
+    if (g.ctx) llama_memory_clear(llama_get_memory(g.ctx), false);
+    g.cache.clear();
+    return g_stop.load() ? -6 : -7;
 }
 
 }  // extern "C"

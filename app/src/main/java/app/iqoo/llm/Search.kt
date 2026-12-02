@@ -2,6 +2,7 @@ package app.iqoo.llm
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 
 data class Hit(val title: String, val url: String, val snippet: String)
 
@@ -22,18 +23,17 @@ data class SearchProvider(
 class SearchOutcome(val hits: List<Hit>, val provider: String, val notes: List<String>)
 
 object Search {
-    fun defaults() = listOf(SearchProvider(SearchKind.KEENABLE), SearchProvider(SearchKind.DDG))
+    fun defaults() = listOf(SearchProvider(SearchKind.DDG), SearchProvider(SearchKind.KEENABLE))
 
     private val uuid = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
     private val hex40 = Regex("^[0-9a-fA-F]{40}$")
 
     /** Guesses the provider from what was pasted. Null when the format is not recognizable. */
     fun detect(pasted: String): SearchProvider? {
-        val k = pasted.trim()
+        val k = pasted.trim().removePrefix("Bearer ").trim()
         return when {
             k.isEmpty() -> null
-            k.startsWith("http://") || k.startsWith("https://") ->
-                if (k.contains("{query}")) SearchProvider(SearchKind.CUSTOM, url = k) else null
+            k.startsWith("https://") -> detectUrl(k)
             k.startsWith("keen_") || k.startsWith("keen-") -> SearchProvider(SearchKind.KEENABLE, key = k)
             k.startsWith("tvly-") -> SearchProvider(SearchKind.TAVILY, key = k)
             k.startsWith("BSA") -> SearchProvider(SearchKind.BRAVE, key = k)
@@ -43,9 +43,21 @@ object Search {
         }
     }
 
+    private fun detectUrl(url: String): SearchProvider? {
+        val address = runCatching { URI(url.replace("{query}", "term")) }.getOrNull() ?: return null
+        return when (address.host?.lowercase()) {
+            "duckduckgo.com", "html.duckduckgo.com", "lite.duckduckgo.com" -> SearchProvider(SearchKind.DDG)
+            "api.keenable.ai" -> SearchProvider(SearchKind.KEENABLE)
+            "api.tavily.com" -> SearchProvider(SearchKind.TAVILY)
+            "api.exa.ai" -> SearchProvider(SearchKind.EXA)
+            "google.serper.dev" -> SearchProvider(SearchKind.SERPER)
+            "api.search.brave.com" -> SearchProvider(SearchKind.BRAVE)
+            else -> if (address.host != null && url.contains("{query}")) SearchProvider(SearchKind.CUSTOM, url = url) else null
+        }
+    }
+
     // In-memory only: nothing about searches or failures is ever written down.
-    private val cooldownUntil = HashMap<String, Long>()
-    private fun id(p: SearchProvider) = p.kind.name + ":" + p.key.takeLast(4) + p.url.hashCode()
+    private val cooldownUntil = HashMap<SearchProvider, Long>()
     fun label(p: SearchProvider) =
         if (p.kind == SearchKind.KEENABLE) (if (p.key.isBlank()) "Keenable (free)" else "Keenable (key)") else p.kind.label
 
@@ -56,10 +68,10 @@ object Search {
             if (!p.enabled) continue
             if (cancelled()) break
             val now = System.currentTimeMillis()
-            val until = cooldownUntil[id(p)] ?: 0L
+            val until = cooldownUntil[p] ?: 0L
             if (until > now) { notes.add("${label(p)}: paused for ${(until - now) / 1000}s"); continue }
             try {
-                val hits = run(p, query, max).filter { it.url.startsWith("http") }.distinctBy { it.url }.take(max)
+                val hits = run(p, query, max).filter { it.url.startsWith("https://") }.distinctBy { it.url }.take(max)
                 if (hits.isNotEmpty()) return SearchOutcome(hits, label(p), notes)
                 notes.add("${label(p)}: no results")
             } catch (e: HttpError) {
@@ -68,13 +80,13 @@ object Search {
                     401, 402, 403 -> 3600
                     else -> 30
                 }
-                cooldownUntil[id(p)] = now + secs * 1000L
+                cooldownUntil[p] = now + secs * 1000L
                 notes.add("${label(p)}: " + when (e.code) {
                     429 -> "rate limited"; 401 -> "key rejected"; 402 -> "out of credits"; 403 -> "access denied"
                     else -> "error ${e.code}"
                 })
             } catch (e: Exception) {
-                cooldownUntil[id(p)] = now + 30_000L
+                cooldownUntil[p] = now + 30_000L
                 notes.add("${label(p)}: unreachable")
             }
         }

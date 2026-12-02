@@ -3,6 +3,9 @@ package app.iqoo.llm
 import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -10,6 +13,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
@@ -23,7 +27,12 @@ object Engine {
     private lateinit var appCtx: Context
     private var started = false
     private val worker = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    private val pageLink = Regex("""https://[^\s<>"']+""")
     @Volatile private var cancelled = false
+    private var loaded: LoadedModel? = null
+
+    private data class LoadedModel(val file: File, val options: Settings, val backend: Backend, val context: Int)
 
     var settings by mutableStateOf(Settings())
     var status by mutableStateOf("No model loaded")
@@ -33,7 +42,11 @@ object Engine {
     var activeBackend by mutableStateOf<Backend?>(null)
     var generating by mutableStateOf(false)
     var statsLine by mutableStateOf("")
-    var devices by mutableStateOf<List<String>>(emptyList())
+    var devices by mutableStateOf<List<Device>>(emptyList())
+    var npuStatus by mutableStateOf("Checking Hexagon v81…")
+    var backendReport by mutableStateOf("")
+    var activeContext by mutableIntStateOf(0)
+    var initialized by mutableStateOf(false)
     var nativeError by mutableStateOf<String?>(null)
     var chatId by mutableStateOf(newId())
     var totalRamGb by mutableStateOf(0.0)
@@ -43,6 +56,7 @@ object Engine {
     val messages = mutableStateListOf<Msg>()
 
     val ready: Boolean get() = activeBackend != null && !loading
+    val projector: File? get() = settings.projectors[File(settings.lastModel).name]?.let(::File)?.takeIf { it.isFile }
 
     private fun newId() = UUID.randomUUID().toString()
 
@@ -53,21 +67,34 @@ object Engine {
         store = AppStore(appCtx)
         docs = DocStore(appCtx.filesDir)
         settings = store.loadSettings()
-        val mi = ActivityManager.MemoryInfo()
-        (appCtx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
-        totalRamGb = mi.totalMem / 1_073_741_824.0
+        totalRamGb = memory().totalMem / 1_073_741_824.0
         val libDir = appCtx.applicationInfo.nativeLibraryDir
         worker.execute {
             try {
-                Llm.init(libDir)
+                npuStatus = when (Llm.init(libDir)) {
+                    -1 -> error("The APK could not initialize the CPU backend.")
+                    0 -> "Hexagon v81 session opened."
+                    1 -> "The APK is missing the Hexagon v81 kernel."
+                    2 -> "OriginOS does not expose the FastRPC driver (libcdsprpc.so) to this app."
+                    3 -> "FastRPC is accessible, but the Hexagon backend could not register a device."
+                    else -> "FastRPC is accessible, but the Hexagon v81 session could not open."
+                }
                 devices = Llm.devices()
             } catch (t: Throwable) {
                 nativeError = "The native library failed to load: ${t.message}"
+                npuStatus = "Hardware check failed."
                 return@execute
             }
-            val last = File(settings.lastModel)
-            if (settings.lastModel.isNotEmpty() && last.isFile) doLoad(last)
+            main.post {
+                initialized = true
+                val last = File(settings.lastModel)
+                if (last.isFile) loadModel(last)
+            }
         }
+    }
+
+    private fun memory() = ActivityManager.MemoryInfo().also {
+        checkNotNull(appCtx.getSystemService(ActivityManager::class.java)).getMemoryInfo(it)
     }
 
     fun set(transform: (Settings) -> Settings) { settings = transform(settings) }
@@ -75,49 +102,122 @@ object Engine {
 
     // ---- model loading ----
     fun loadModel(file: File) {
-        if (nativeError != null || loading || generating) return
-        worker.execute { doLoad(file) }
+        if (!initialized || loading || generating) return
+        loading = true
+        cancelled = false
+        status = "Loading ${file.name}…"
+        val options = settings
+        worker.execute {
+            val next = try {
+                loadBackends(file, options, options.backend.candidates())
+            } catch (_: Exception) {
+                status = "Could not load this model."
+                null
+            }
+            main.post {
+                if (next != null) {
+                    set { it.copy(lastModel = file.absolutePath) }
+                    persistSettings()
+                }
+                loading = false
+            }
+        }
     }
 
-    private fun doLoad(file: File) {
-        loading = true
-        status = "Loading ${file.name}…"
-        val s = settings
-        val chain = when (s.backend) {
-            Backend.NPU -> listOf(Backend.NPU, Backend.GPU, Backend.CPU)
-            Backend.GPU -> listOf(Backend.GPU, Backend.CPU)
-            Backend.CPU -> listOf(Backend.CPU)
+    private fun loadBackends(file: File, options: Settings, candidates: List<Backend>,
+                             priorFailures: List<String> = emptyList()): LoadedModel? {
+        clearLoadedModel()
+        backendReport = ""
+        val parts = store.modelParts(file)
+        val info = Llm.ggufInfo(file.absolutePath)
+        if (!file.isFile || (info != null && info.splitCount > parts.size)) {
+            status = "This GGUF is missing a file or a shard."
+            return null
         }
-        var rc = -1
-        var used: Backend? = null
-        Llm.unload()
-        activeBackend = null
-        for (b in chain) {
-            status = "Loading ${file.name} on ${b.name}…"
-            rc = Llm.load(file.absolutePath, b, s.contextLength, s.threads, s.batch, s.flashAttn, s.q8Kv, s.mmap)
-            if (rc == 0) { used = b; break }
-        }
-        if (used == null) {
-            modelName = null
-            status = when (rc) {
-                -1 -> "Could not load this model. It may be corrupt, unsupported, or too large for memory."
-                -2 -> "Could not create a context. Try a smaller context length in Settings."
-                else -> "Could not load the model (code $rc)."
+        val requested = if (options.contextLength == 0) {
+            autoContext(memory().availMem, parts.sumOf { it.length() }, info, options.q8Kv)
+        } else options.contextLength
+        val failures = priorFailures.toMutableList()
+        for (backend in candidates) {
+            if (cancelled) break
+            if (devices.none { it.backend == backend }) {
+                failures.add("${backend.label} unavailable")
+                continue
             }
-        } else {
-            modelName = file.name.removeSuffix(".gguf")
-            activeBackend = used
-            status = if (used == s.backend) "Ready" else "Ready (${s.backend.name} unavailable, using ${used.name})"
-            applySampling(s)
-            settings = settings.copy(lastModel = file.absolutePath)
-            store.saveSettings(settings)
+            status = "Loading ${file.name} on ${backend.label}…"
+            var ctx = requested.coerceAtLeast(128)
+            var code: Int
+            do {
+                code = Llm.load(file.absolutePath, backend, ctx, options.threads, minOf(options.batch, ctx),
+                    options.flashAttn, options.q8Kv, options.mmap)
+                if (code == 0) {
+                    val fresh = LoadedModel(file, options, backend, Llm.contextSize())
+                    loaded = fresh
+                    activeBackend = backend
+                    activeContext = fresh.context
+                    modelName = info?.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
+                    backendReport = failures.joinToString(" · ")
+                    status = if (failures.isEmpty()) "Ready" else "Using ${backend.label} after fallback"
+                    return fresh
+                }
+                if (code != -2 || options.contextLength != 0 || ctx <= 2048 || cancelled) break
+                ctx = maxOf(2048, ctx / 2)
+            } while (true)
+            failures.add("${backend.label}: " + when (code) {
+                -1 -> "could not load model"
+                -2 -> "could not allocate context"
+                -9 -> "no compatible model weights offloaded"
+                else -> "unavailable"
+            })
         }
-        loading = false
+        backendReport = failures.joinToString(" · ")
+        status = if (cancelled) "No model loaded" else "Could not load this model"
+        return null
+    }
+
+    private fun clearLoadedModel() {
+        Llm.unload()
+        loaded = null
+        activeBackend = null
+        activeContext = 0
+        modelName = null
+    }
+
+    fun selectBackend(backend: Backend) {
+        if (settings.backend == backend || loading || generating) return
+        set { it.copy(backend = backend) }
+        persistSettings()
+        if (ready) loadModel(File(settings.lastModel))
     }
 
     fun unload() {
-        if (generating || loading) return
-        worker.execute { Llm.unload(); activeBackend = null; modelName = null; status = "No model loaded" }
+        if (!ready || generating) return
+        loading = true
+        status = "Unloading model…"
+        set { it.copy(lastModel = "") }
+        persistSettings()
+        worker.execute {
+            clearLoadedModel()
+            main.post {
+                status = "No model loaded"
+                backendReport = ""
+                statsLine = ""
+                loading = false
+            }
+        }
+    }
+
+    fun setProjector(model: File, projector: File?) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { setProjector(model, projector) }
+            return
+        }
+        set {
+            val items = if (projector == null) it.projectors - model.name
+            else it.projectors + (model.name to projector.absolutePath)
+            it.copy(projectors = items)
+        }
+        persistSettings()
     }
 
     private fun applySampling(s: Settings) =
@@ -145,24 +245,30 @@ object Engine {
     fun importDocs(uris: List<Uri>) {
         if (uris.isEmpty()) return
         thread {
-            var ok = 0
+            val added = mutableSetOf<String>()
             val problems = ArrayList<String>()
             for (u in uris) {
-                var name = "document"
-                appCtx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getString(0)?.let { name = it }
-                }
-                docsStatus = "Reading $name…"
+                var name = "Document"
                 try {
-                    docs.add(name, Extract.fromUri(appCtx, u, name))
-                    ok++
-                } catch (e: Throwable) {
+                    appCtx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0)?.let { name = it }
+                    }
+                    docsStatus = "Reading $name…"
+                    added.add(docs.add(name, Extract.fromUri(appCtx, u, name)).id)
+                } catch (e: Exception) {
                     problems.add("$name: ${e.message ?: "could not be read"}")
                 }
+            }
+            main.post {
+                if (added.isNotEmpty()) {
+                    set { it.copy(enabledDocs = it.enabledDocs + added) }
+                    persistSettings()
+                }
+                val addedNote = if (added.isNotEmpty()) "Added ${added.size} " +
+                    (if (added.size == 1) "document." else "documents.") else ""
+                docsStatus = (listOf(addedNote) + problems).filter { it.isNotBlank() }.joinToString(" ")
                 docsVersion++
             }
-            docsStatus = (if (ok > 0) "Added $ok document${if (ok == 1) "" else "s"}. " else "") + problems.joinToString(" ")
-            docsVersion++
         }
     }
 
@@ -195,82 +301,138 @@ object Engine {
     // ---- sending ----
     private class Retrieval(val ranked: List<Passage>, val sources: List<Source>, val notes: String)
 
-    fun send(text: String) {
+    fun send(text: String, image: Uri? = null) {
         if (generating || !ready || text.isBlank()) return
         val question = text.trim()
-        messages.add(Msg("user", question))
+        val imageProjector = if (image != null) projector ?: return else null
+        Llm.clearStop()
+        cancelled = false
+        messages.add(Msg("user", question, image = if (image != null) "Image attached" else ""))
         messages.add(Msg("assistant", ""))
         generating = true
-        cancelled = false
         statsLine = ""
+        phase = "Reading your message…"
         val history = messages.dropLast(1).toList()
+        val id = chatId
         val s = settings
         worker.execute {
-            val answer = StringBuilder()
-            var extra = ""
+            var reply = Msg("assistant", "")
             try {
-                applySampling(s)
+                val pixels = image?.let { ChatImage.read(appCtx, it) }
                 val retrieval = if (s.webOn || s.docsOn) retrieve(question, history, s) else null
-                if (cancelled) { answer.append("Stopped."); return@execute }
-                phase = "Reading your message…"
-
-                var maxChars = (Llm.contextSize() * 0.45 * 3.2).toInt().coerceAtLeast(1200)
-                var prompt: String? = null
-                var used: List<Source> = emptyList()
-                for (attempt in 0..6) {
-                    val (ctxText, usedNow) = if (retrieval != null && retrieval.ranked.isNotEmpty())
-                        Rag.buildContext(retrieval.ranked, retrieval.sources, maxChars) else ("" to emptyList())
-                    val lastText = if (ctxText.isBlank()) question else augment(question, ctxText)
-                    val bp = buildPrompt(history, s, lastText)
-                    prompt = bp.text
-                    used = usedNow
-                    if (bp.text == null || bp.fits || ctxText.isBlank() || maxChars <= 600) break
-                    maxChars = maxChars * 3 / 4
-                }
-                if (retrieval != null) {
-                    extra = buildString {
-                        if (retrieval.notes.isNotBlank()) append(retrieval.notes)
-                        if (used.isNotEmpty()) {
-                            if (isNotEmpty()) append("\n")
-                            append("Sources\n")
-                            append(used.mapIndexed { i, src -> "[${i + 1}] ${src.label}" + if (src.url.isNotEmpty()) " — ${src.url}" else "" }.joinToString("\n"))
+                var current = checkNotNull(loaded)
+                val failures = mutableListOf<String>()
+                while (!cancelled) {
+                    val (prompt, extra) = preparePrompt(history, s, question, retrieval, pixels != null)
+                    reply = Msg("assistant", "", extra)
+                    if (prompt == null) {
+                        reply = reply.withStatus("This model does not include a usable chat template.")
+                        break
+                    }
+                    if (!prompt.fits) {
+                        reply = reply.withStatus(errorText(-5))
+                        break
+                    }
+                    if (pixels != null && imageProjector != null) {
+                        phase = "Reading the image…"
+                        if (!Llm.loadProjector(imageProjector.absolutePath, s.threads)) {
+                            reply = reply.withStatus("The image projector could not load. Choose the projector made for this model.")
+                            break
+                        }
+                    } else phase = "Writing reply…"
+                    if (cancelled) break
+                    applySampling(s)
+                    val output = ReplyStream(prompt.value)
+                    messages[messages.lastIndex] = output.message()
+                    var lastUpdate = 0L
+                    val stream = Utf8Stream { piece ->
+                        output.add(piece)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastUpdate >= 40) {
+                            messages[messages.lastIndex] = output.message()
+                            lastUpdate = now
                         }
                     }
+                    val rc = Llm.generate(prompt.value.text, s.maxTokens, stream, pixels)
+                    stream.flush()
+                    output.finish()
+                    reply = output.message(extra)
+                    if (rc >= 0) {
+                        val st = Llm.stats()
+                        statsLine = String.format(Locale.US, "%.1f tok/s · %d tokens · %s",
+                            st.generatedTps, st.generatedTokens, current.backend.label)
+                        break
+                    }
+                    if (cancelled) break
+
+                    val remaining = current.options.backend.candidates().dropWhile { it != current.backend }.drop(1)
+                    if (rc != -7 || remaining.isEmpty()) {
+                        reply = reply.withStatus(errorText(rc))
+                        break
+                    }
+
+                    failures.add("${current.backend.label}: decoding failed")
+                    phase = "Switching backend and retrying…"
+                    messages[messages.lastIndex] = Msg("assistant", "")
+                    val next = loadBackends(current.file, current.options, remaining, failures)
+                    if (next == null) {
+                        if (!cancelled) reply = reply.withStatus("The available backends could not finish this reply.")
+                        break
+                    }
+                    current = next
                 }
-                if (prompt == null) {
-                    answer.append("This model does not include a usable chat template.")
-                    return@execute
-                }
-                phase = "Thinking…"
-                val stream = Utf8Stream { piece ->
-                    answer.append(piece)
-                    messages[messages.lastIndex] = Msg("assistant", answer.toString())
-                }
-                val rc = Llm.generate(prompt, s.maxTokens, stream)
-                stream.flush()
-                if (rc < 0) {
-                    if (answer.isNotEmpty()) answer.append("\n\n")
-                    answer.append(errorText(rc))
-                } else {
-                    val st = Llm.stats()
-                    statsLine = "%.1f tok/s · prompt %.0f tok/s · %d tokens · %s".format(
-                        st.generatedTps, st.promptTps, st.generatedTokens, activeBackend?.name ?: "")
-                }
-            } catch (t: Throwable) {
-                answer.append("Something went wrong while generating.")
+                if (cancelled) reply = reply.withStatus("Stopped.")
+            } catch (e: Exception) {
+                reply = reply.withStatus(if (image != null) "Could not process the image or generate a reply."
+                    else "Could not generate a reply.")
             } finally {
                 phase = ""
-                messages[messages.lastIndex] = Msg("assistant", answer.toString(), extra)
-                store.saveChat(chatId, messages.toList())
+                messages[messages.lastIndex] = reply
+                store.saveChat(id, messages.toList())
                 generating = false
             }
         }
     }
 
+    private fun Msg.withStatus(note: String) = copy(extra = listOf(note, extra).filter { it.isNotBlank() }.joinToString("\n"))
+
+    private fun preparePrompt(history: List<Msg>, s: Settings, question: String, retrieval: Retrieval?,
+                              hasImage: Boolean): Pair<BuiltPrompt?, String> {
+        var maxChars = (Llm.contextSize() * 0.45 * 3.2).toInt().coerceAtLeast(1200)
+        var prompt: BuiltPrompt? = null
+        var used: List<Source> = emptyList()
+        repeat(7) {
+            val (ctxText, usedNow) = if (retrieval != null && retrieval.ranked.isNotEmpty())
+                Rag.buildContext(retrieval.ranked, retrieval.sources, maxChars) else ("" to emptyList())
+            val lastText = if (ctxText.isBlank()) question else augment(question, ctxText)
+            val formatted = if (hasImage) "<__media__>\n$lastText" else lastText
+            prompt = buildPrompt(history, s, formatted, hasImage)
+            used = usedNow
+            if (prompt == null || prompt?.fits == true || ctxText.isBlank() || maxChars <= 600) {
+                return prompt to sourceDetails(retrieval, used)
+            }
+            maxChars = maxChars * 3 / 4
+        }
+        return prompt to sourceDetails(retrieval, used)
+    }
+
+    private fun sourceDetails(retrieval: Retrieval?, used: List<Source>): String = buildString {
+        if (retrieval == null) return@buildString
+        append(retrieval.notes)
+        if (used.isNotEmpty()) {
+            if (isNotEmpty()) appendLine()
+            appendLine("Sources")
+            append(used.mapIndexed { i, src ->
+                "[${i + 1}] ${src.label}" + if (src.url.isNotEmpty()) " — ${src.url}" else ""
+            }.joinToString("\n"))
+        }
+    }
+
     private fun errorText(rc: Int) = when (rc) {
-        -5 -> "The conversation no longer fits in the context window. Raise the context length in Settings or start a new chat."
+        -5 -> "This message no longer fits in the context window. Raise the context length or shorten the message."
         -6 -> "Stopped."
-        -7 -> "The model failed while decoding. Try the CPU backend or a smaller batch size."
+        -7 -> "The model failed while decoding. Try a smaller batch or a different GGUF."
+        -10 -> "This projector could not encode the image with the loaded model."
         else -> "Generation failed (code $rc)."
     }
 
@@ -291,27 +453,28 @@ object Engine {
         }
 
         if (s.webOn && !cancelled) {
-            phase = "Searching the web…"
-            val prev = history.dropLast(1).lastOrNull { it.role == "user" }?.content
-            val query = (if (question.split(' ').size < 5 && prev != null) "$prev $question" else question).take(200)
-            val out = Search.search(query, s.searchProviders, s.webResults) { cancelled }
-            if (out.hits.isEmpty()) {
-                notes.add("Web search failed" + if (out.notes.isNotEmpty()) " (" + out.notes.joinToString("; ") + ")" else "")
+            val links = pageLink.findAll(question).map { it.value.trimEnd('.', ',', ')', ']', ';', '!', '?') }
+                .distinct().take(s.webPages).toList()
+            if (links.isNotEmpty()) {
+                phase = "Reading linked pages…"
+                val pages = links.map { Hit(Uri.parse(it).host ?: "Linked page", it, "") }
+                addPages(pages, sources, passages)
+                if (passages.none { sources[it.src].url in links }) notes.add("Could not read the linked pages.")
             } else {
-                notes.add("Web search via ${out.provider}" + if (out.notes.isNotEmpty()) " after: " + out.notes.joinToString("; ") else "")
-                phase = "Reading pages…"
-                val top = out.hits.take(s.webPages)
-                val pages = fetchPages(top)
-                top.forEachIndexed { i, hit ->
-                    val idx = sources.size
-                    sources.add(Source(hit.title.ifBlank { hit.url }, hit.url))
-                    Rag.chunk(pages[i] ?: hit.snippet).forEach { passages.add(Passage(idx, it)) }
-                }
-                for (hit in out.hits.drop(s.webPages)) {
-                    if (hit.snippet.isBlank()) continue
-                    val idx = sources.size
-                    sources.add(Source(hit.title.ifBlank { hit.url }, hit.url))
-                    passages.add(Passage(idx, hit.snippet))
+                phase = "Searching the web…"
+                val prev = history.dropLast(1).lastOrNull { it.role == "user" }?.content
+                val query = (if (question.split(' ').size < 5 && prev != null) "$prev $question" else question).take(200)
+                val out = Search.search(query, s.searchProviders, s.webResults) { cancelled }
+                if (out.hits.isEmpty()) {
+                    notes.add("Web search failed" + if (out.notes.isNotEmpty()) " (" + out.notes.joinToString("; ") + ")" else "")
+                } else if (!cancelled) {
+                    notes.add("Web search via ${out.provider}" + if (out.notes.isNotEmpty()) " after " + out.notes.joinToString("; ") else "")
+                    phase = "Reading pages…"
+                    addPages(out.hits.take(s.webPages), sources, passages)
+                    out.hits.drop(s.webPages).filter { it.snippet.isNotBlank() }.forEach { hit ->
+                        passages.add(Passage(sources.size, hit.snippet))
+                        sources.add(Source(hit.title.ifBlank { hit.url }, hit.url))
+                    }
                 }
             }
         }
@@ -322,12 +485,26 @@ object Engine {
         return Retrieval(ranked, sources, notes.joinToString("\n"))
     }
 
+    private fun addPages(hits: List<Hit>, sources: MutableList<Source>, passages: MutableList<Passage>) {
+        val pages = fetchPages(hits)
+        for ((index, hit) in hits.withIndex()) {
+            val body = pages[index]
+            if (body.isNullOrBlank() && hit.snippet.isBlank()) continue
+            val id = sources.size
+            sources.add(Source(hit.title.ifBlank { hit.url }, hit.url))
+            Rag.chunk(body ?: hit.snippet).forEach { passages.add(Passage(id, it)) }
+        }
+    }
+
     private fun fetchPages(hits: List<Hit>): List<String?> {
         val res = arrayOfNulls<String>(hits.size)
         val threads = hits.mapIndexed { i, h ->
             thread { res[i] = try { Reader.read(appCtx, h.url) } catch (_: Throwable) { null } }
         }
-        threads.forEach { it.join(20_000) }
+        val end = SystemClock.elapsedRealtime() + 20_000
+        threads.forEach { t ->
+            while (t.isAlive && !cancelled && SystemClock.elapsedRealtime() < end) t.join(250)
+        }
         return res.toList()
     }
 
@@ -335,12 +512,14 @@ object Engine {
         "Use the context below to answer the question. Cite sources like [1] when you use them. " +
             "If the context does not contain the answer, say so instead of guessing.\n\nContext:\n$context\n\nQuestion: $question"
 
-    private class BuiltPrompt(val text: String?, val fits: Boolean)
+    private class BuiltPrompt(val value: FormattedPrompt, val fits: Boolean)
 
     /** Formats the chat with the model's template, dropping the oldest exchanges until it fits the context. */
-    private fun buildPrompt(history: List<Msg>, s: Settings, lastText: String): BuiltPrompt {
-        val reserve = if (s.maxTokens > 0) s.maxTokens else Llm.contextSize() / 4
-        val budget = Llm.contextSize() - reserve
+    private fun buildPrompt(history: List<Msg>, s: Settings, lastText: String, hasImage: Boolean): BuiltPrompt? {
+        val context = Llm.contextSize()
+        val replyReserve = s.maxTokens.takeIf { it > 0 }?.coerceAtMost(context / 2) ?: context / 4
+        val imageReserve = if (hasImage) minOf(768, context / 4) else 0
+        val budget = context - replyReserve - imageReserve
         val turns = history.dropLast(1).map { it.role to it.content } + (history.last().role to lastText)
         var start = 0
         while (true) {
@@ -348,8 +527,8 @@ object Engine {
                 if (s.systemPrompt.isNotBlank()) add("system" to s.systemPrompt)
                 addAll(turns.drop(start))
             }
-            val p = Llm.applyTemplate(msgs, s.thinking) ?: return BuiltPrompt(null, false)
-            val fits = Llm.countTokens(p) <= budget
+            val p = Llm.applyTemplate(msgs, s.thinking) ?: return null
+            val fits = Llm.countTokens(p.text) <= budget
             if (fits || turns.size - start <= 1) return BuiltPrompt(p, fits)
             start = minOf(start + 2, turns.size - 1)
         }

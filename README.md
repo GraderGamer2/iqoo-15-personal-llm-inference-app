@@ -1,27 +1,23 @@
-# nkz's Inference (iQOO 15 local LLM app)
+# nkz's Inference
 
-Local GGUF inference tuned for the iQOO 15 (Snapdragon 8 Elite Gen 5): CPU, Adreno GPU (OpenCL) and
-Hexagon NPU backends. No logging, no telemetry. The only permission is INTERNET.
+Local GGUF chat for the iQOO 15 and Snapdragon 8 Elite Gen 5. The ARM64 APK contains llama.cpp, the Adreno OpenCL and Hexagon backends, and the v81 DSP kernel. Inference and document retrieval happen on the phone.
 
-## Status
-- [x] Milestone 1: native layer + workflow (built green)
-- [x] Milestone 2: app shell: chat, model import, settings, Material You, no animations
-- [x] Milestone 3: Hugging Face browser, documents + retrieval, web search with automatic fallback  <- this zip
-- [ ] Later: OCR / vision for pictures and scanned PDFs, embedding-based retrieval
+## Use
+
+- In **Models**, import a GGUF or download one from Hugging Face. Load it to start chatting. **Unload** frees the model, context, and image projector while keeping the files and chats.
+- **Settings → Backend → Auto** tries the NPU, GPU, and CPU in that order. It retries with the next backend if model loading or decoding fails. The chat header shows the active backend. The NPU status in Settings distinguishes a missing FastRPC driver from a failed Hexagon session. OriginOS must expose the public driver to the app.
+- **Automatic context length** estimates capacity from available RAM, model files, and GGUF metadata. Manual context, CPU threads, batch size, and sampling controls are also available.
+- The **Web** chip enables DuckDuckGo search or reading HTTPS links in the message. Keyless Keenable is the default fallback for new installs. Settings let you reorder providers, add a Keenable key or another provider, and test the chain.
+- Import PDFs with selectable text, DOCX, PPTX, XLSX, or text in **Manage docs** and turn on **Docs** to retrieve passages. Image-only PDFs require OCR outside the app.
+- For vision, import the matching `mmproj` GGUF using **Add image projector** under the model. Load the model, then use **Image** to attach a picture to a message. The image encoder runs on CPU.
+- Model reasoning appears in a collapsible card when the model emits reasoning delimiters. **Settings → Behavior** controls whether the chat scrolls as a reply streams.
+
+The app has no analytics or app-generated logs. Its only Android permission is Internet, used for Hugging Face and explicitly enabled web requests. Models, projectors, settings, documents, and chats stay in private app storage.
 
 ## Build
-1. Replace the old `.github/workflows/native.yml` with `.github/workflows/build.yml` (delete the old file).
-2. Upload everything else from this zip to the repo (keep folder structure).
-3. Actions -> "Build app" -> Run workflow. The `iqoo-llm-apk` artifact is the installable APK.
-4. Optional, so updates install over the old version: create a keystore once and add repo secrets
-   `KEYSTORE_B64` (base64 of the .jks) and `KEYSTORE_PASS`, with key alias `app`.
-   Without them each build uses a temporary key and you must uninstall the previous build first.
 
-If a step fails, send Claude the failing step's log.
+The **Build app** workflow produces a signed ARM64 APK in the `iqoo-llm-apk` artifact. It also supports manual dispatch. The Snapdragon build uses the pinned llama.cpp version, FP16, dot-product and I8MM CPU instructions, O3 and LTO. The build adds Clang's Oryon scheduling flag when available and strips the ARM libraries.
 
-## Layout
-- `native/jni`: llama.cpp bridge (C++), added into the llama.cpp tree by the workflow
-- `app/`: Kotlin + Jetpack Compose app. All app data lives in the app's private folder:
-  `models/`, `chats/`, `settings.json`
+For in-place updates, set the `KEYSTORE_B64` and `KEYSTORE_PASS` repository secrets using the original signing key with alias `app`. Without those secrets, each run creates a temporary key. Android requires the same signing certificate for an update that retains app data.
 
-Licenses: llama.cpp is MIT.
+llama.cpp is MIT licensed.

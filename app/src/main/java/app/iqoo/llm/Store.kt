@@ -3,18 +3,20 @@ package app.iqoo.llm
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
 /** [extra] is display-only (sources, search notes) and is never fed back to the model. */
-data class Msg(val role: String, val content: String, val extra: String = "")
+data class Msg(val role: String, val content: String, val extra: String = "", val reasoning: String = "",
+               val thinking: Boolean = false, val image: String = "")
 data class ChatMeta(val id: String, val title: String, val updated: Long)
 
 data class Settings(
-    val backend: Backend = Backend.CPU,
+    val backend: Backend = Backend.AUTO,
     val threads: Int = 6,
-    val contextLength: Int = 4096,
+    val contextLength: Int = 0,
     val batch: Int = 512,
     val flashAttn: Boolean = true,
     val q8Kv: Boolean = false,
@@ -28,6 +30,7 @@ data class Settings(
     val maxTokens: Int = 1024,
     val systemPrompt: String = "You are a helpful assistant.",
     val thinking: Boolean = false,
+    val autoScroll: Boolean = true,
     val lastModel: String = "",
     val webOn: Boolean = false,
     val docsOn: Boolean = false,
@@ -36,6 +39,7 @@ data class Settings(
     val webPages: Int = 3,
     val passages: Int = 5,
     val enabledDocs: Set<String> = emptySet(),
+    val projectors: Map<String, String> = emptyMap(),
 )
 
 /** Everything the app stores lives under filesDir: models/, chats/ and settings.json. */
@@ -43,17 +47,17 @@ class AppStore(private val ctx: Context) {
     private val root: File = ctx.filesDir
     val modelsDir = File(root, "models").apply { mkdirs() }
     private val chatsDir = File(root, "chats").apply { mkdirs() }
-    private val settingsFile = File(root, "settings.json")
+    private val settingsFile = AtomicFile(File(root, "settings.json"))
 
     // ---- settings ----
     fun loadSettings(): Settings {
         val d = Settings()
         return try {
-            val j = JSONObject(settingsFile.readText())
+            val j = JSONObject(settingsFile.readFully().toString(Charsets.UTF_8))
             Settings(
                 backend = Backend.entries.firstOrNull { it.name == j.optString("backend") } ?: d.backend,
                 threads = j.optInt("threads", d.threads),
-                contextLength = j.optInt("contextLength", d.contextLength),
+                contextLength = j.optInt("contextLength", d.contextLength).coerceIn(0, 32768),
                 batch = j.optInt("batch", d.batch),
                 flashAttn = j.optBoolean("flashAttn", d.flashAttn),
                 q8Kv = j.optBoolean("q8Kv", d.q8Kv),
@@ -67,6 +71,7 @@ class AppStore(private val ctx: Context) {
                 maxTokens = j.optInt("maxTokens", d.maxTokens),
                 systemPrompt = j.optString("systemPrompt", d.systemPrompt),
                 thinking = j.optBoolean("thinking", d.thinking),
+                autoScroll = j.optBoolean("autoScroll", d.autoScroll),
                 lastModel = j.optString("lastModel", d.lastModel),
                 webOn = j.optBoolean("webOn", d.webOn),
                 docsOn = j.optBoolean("docsOn", d.docsOn),
@@ -77,15 +82,19 @@ class AppStore(private val ctx: Context) {
                             SearchKind.entries.firstOrNull { it.name == o.optString("kind") } ?: SearchKind.DDG,
                             o.optString("key"), o.optBoolean("enabled", true), o.optString("url"), o.optString("header"))
                     }
-                }?.takeIf { it.isNotEmpty() } ?: d.searchProviders,
+                } ?: d.searchProviders,
                 webResults = j.optInt("webResults", d.webResults),
                 webPages = j.optInt("webPages", d.webPages),
                 passages = j.optInt("passages", d.passages),
                 enabledDocs = j.optJSONArray("enabledDocs")?.let { a -> List(a.length()) { a.getString(it) }.toSet() } ?: d.enabledDocs,
+                projectors = j.optJSONObject("projectors")?.let { map ->
+                    map.keys().asSequence().associateWith { map.getString(it) }
+                } ?: d.projectors,
             )
         } catch (_: Exception) { d }
     }
 
+    @Synchronized
     fun saveSettings(s: Settings) {
         val j = JSONObject()
             .put("backend", s.backend.name).put("threads", s.threads).put("contextLength", s.contextLength)
@@ -94,6 +103,7 @@ class AppStore(private val ctx: Context) {
             .put("minP", s.minP.toDouble()).put("repeatPenalty", s.repeatPenalty.toDouble())
             .put("repeatLastN", s.repeatLastN).put("maxTokens", s.maxTokens)
             .put("systemPrompt", s.systemPrompt).put("thinking", s.thinking).put("lastModel", s.lastModel)
+            .put("autoScroll", s.autoScroll).put("projectors", JSONObject(s.projectors))
             .put("webOn", s.webOn).put("docsOn", s.docsOn).put("webResults", s.webResults)
             .put("webPages", s.webPages).put("passages", s.passages)
         val provs = JSONArray()
@@ -105,42 +115,67 @@ class AppStore(private val ctx: Context) {
         val docs = JSONArray()
         s.enabledDocs.forEach { docs.put(it) }
         j.put("enabledDocs", docs)
-        try { settingsFile.writeText(j.toString()) } catch (_: Exception) {}
+        val stream = try { settingsFile.startWrite() } catch (_: Exception) { return }
+        try {
+            stream.write(j.toString().toByteArray())
+            settingsFile.finishWrite(stream)
+        } catch (_: Exception) {
+            settingsFile.failWrite(stream)
+        }
     }
 
     // ---- models ----
     fun listModels(): List<File> =
-        modelsDir.listFiles { f -> f.isFile && f.name.endsWith(".gguf", ignoreCase = true) }
+        modelsDir.listFiles { f -> f.isFile && f.name.endsWith(".gguf", ignoreCase = true) &&
+            (shard.matchEntire(f.name)?.groupValues?.get(2)?.toIntOrNull() ?: 1) == 1 }
             ?.sortedBy { it.name.lowercase() } ?: emptyList()
 
+    private val shard = Regex("(.*)-(\\d{5})-of-(\\d{5})\\.gguf", RegexOption.IGNORE_CASE)
+
+    fun modelParts(file: File): List<File> {
+        val match = shard.matchEntire(file.name) ?: return listOf(file)
+        val (prefix, _, total) = match.destructured
+        return file.parentFile?.listFiles { part ->
+            part.isFile && shard.matchEntire(part.name)?.groupValues?.let {
+                it[1] == prefix && it[3] == total
+            } == true
+        }?.toList().orEmpty()
+    }
+
     /** Copies a picked GGUF into the app's models folder. Throws if it is not a GGUF file. */
-    fun importModel(uri: Uri, onProgress: (Long) -> Unit): File {
+    fun importModel(uri: Uri, onProgress: (Long) -> Unit): File = copyGguf(uri, modelsDir, onProgress)
+
+    fun importProjector(model: File, uri: Uri, onProgress: (Long) -> Unit): File =
+        copyGguf(uri, File(root, "projectors/${model.name}").apply { mkdirs() }, onProgress)
+
+    private fun copyGguf(uri: Uri, dir: File, onProgress: (Long) -> Unit): File {
         var name = "model.gguf"
         ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0)?.let { name = it }
         }
         name = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
         if (!name.endsWith(".gguf", ignoreCase = true)) name += ".gguf"
-        val dest = File(modelsDir, name)
-        val tmp = File(modelsDir, "$name.part")
+        val dest = File(dir, name)
+        val tmp = File.createTempFile("gguf-", ".part", dir)
         try {
             val input = ctx.contentResolver.openInputStream(uri) ?: error("Cannot open the selected file.")
             input.use { i ->
                 tmp.outputStream().use { o ->
                     val buf = ByteArray(1 shl 20)
-                    var total = 0L
+                    val magic = i.readNBytes(4)
+                    if (magic.toString(Charsets.US_ASCII) != "GGUF")
+                        error("That file is not a GGUF file.")
+                    o.write(magic)
+                    var total = 4L
                     while (true) {
                         val n = i.read(buf)
                         if (n < 0) break
-                        if (total == 0L && (n < 4 || String(buf, 0, 4, Charsets.ISO_8859_1) != "GGUF"))
-                            error("That file is not a GGUF model.")
                         o.write(buf, 0, n)
                         total += n
                         onProgress(total)
                     }
                 }
             }
-            dest.delete()
             if (!tmp.renameTo(dest)) error("Could not save the model.")
         } finally {
             tmp.delete()
@@ -159,18 +194,27 @@ class AppStore(private val ctx: Context) {
 
     fun loadChat(id: String): List<Msg> = try {
         val a = JSONObject(File(chatsDir, "$id.json").readText()).getJSONArray("messages")
-        List(a.length()) { Msg(a.getJSONObject(it).getString("r"), a.getJSONObject(it).getString("c"), a.getJSONObject(it).optString("x", "")) }
+        List(a.length()) { i ->
+            val m = a.getJSONObject(i)
+            val role = m.getString("r")
+            val content = m.getString("c")
+            val extra = m.optString("x", "")
+            if (role == "assistant" && !m.has("t")) {
+                ReplyStream().apply { add(content); finish() }.message(extra)
+            } else Msg(role, content, extra, m.optString("t", ""), image = m.optString("i", ""))
+        }
     } catch (_: Exception) { emptyList() }
 
     fun saveChat(id: String, messages: List<Msg>) {
         if (messages.isEmpty()) return
         val title = messages.firstOrNull { it.role == "user" }?.content?.trim()?.lineSequence()?.firstOrNull()?.take(48) ?: "Chat"
         val arr = JSONArray()
-        messages.forEach { arr.put(JSONObject().put("r", it.role).put("c", it.content).put("x", it.extra)) }
+        messages.forEach { arr.put(JSONObject().put("r", it.role).put("c", it.content).put("x", it.extra)
+            .put("t", it.reasoning).put("i", it.image)) }
         val j = JSONObject().put("id", id).put("title", title).put("updated", System.currentTimeMillis()).put("messages", arr)
         try { File(chatsDir, "$id.json").writeText(j.toString()) } catch (_: Exception) {}
     }
 
     fun deleteChat(id: String) { File(chatsDir, "$id.json").delete() }
-    fun deleteModel(f: File) { f.delete() }
+    fun deleteModel(f: File) { modelParts(f).forEach { it.delete() } }
 }

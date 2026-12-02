@@ -253,7 +253,7 @@ fun SearchSettings() {
             color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.padding(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${i + 1}. ${Search.label(p)}", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    Text(Search.label(p), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                     IconButton({ save(providers.toMutableList().also { l -> l.add(i - 1, l.removeAt(i)) }) }, enabled = i > 0) {
                         Icon(Icons.Filled.KeyboardArrowUp, "Move up")
                     }
@@ -281,7 +281,7 @@ fun SearchSettings() {
                         value = p.url,
                         onValueChange = { v -> save(providers.mapIndexed { j, q -> if (j == i) q.copy(url = v.trim()) else q }) },
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp), singleLine = true,
-                        placeholder = { Text("URL containing {query}") },
+                        placeholder = { Text("HTTPS URL containing {query}") },
                     )
                     OutlinedTextField(
                         value = p.header,
@@ -301,13 +301,14 @@ fun SearchSettings() {
         value = pasted, onValueChange = { pasted = it.trim() },
         modifier = Modifier.fillMaxWidth(), singleLine = true,
         placeholder = { Text("Paste an API key, or a search URL with {query}") },
+        visualTransformation = PasswordVisualTransformation(),
     )
     if (pasted.isNotEmpty()) {
         if (detected != null) {
-            Text("Recognized: ${detected.kind.label}", Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.primary)
+            Text("Recognized ${detected.kind.label}", Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.primary)
             Button({ save(providers + detected); pasted = "" }) { Text("Add") }
         } else {
-            Text("Could not tell which service this key is for. Choose one:", Modifier.padding(vertical = 6.dp),
+            Text("Select the provider for this key, or paste an HTTPS URL with {query}.", Modifier.padding(vertical = 6.dp),
                 style = MaterialTheme.typography.bodySmall)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(SearchKind.TAVILY, SearchKind.EXA, SearchKind.SERPER, SearchKind.BRAVE, SearchKind.KEENABLE).forEach { k ->
@@ -319,11 +320,14 @@ fun SearchSettings() {
     if (providers.none { it.kind == SearchKind.DDG }) {
         TextButton({ save(providers + SearchProvider(SearchKind.DDG)) }) { Text("Add DuckDuckGo (no key)") }
     }
+    if (providers.none { it.kind == SearchKind.KEENABLE && it.key.isBlank() }) {
+        TextButton({ save(providers + SearchProvider(SearchKind.KEENABLE)) }) { Text("Add keyless Keenable") }
+    }
 
     SliderRow("Results per search", s.webResults.toFloat(), 3f..10f, 6, "${s.webResults}", { Engine.set { st -> st.copy(webResults = it.toInt()) } })
     SliderRow("Pages to read", s.webPages.toFloat(), 1f..5f, 3, "${s.webPages}", { Engine.set { st -> st.copy(webPages = it.toInt()) } })
     SliderRow("Passages given to the model", s.passages.toFloat(), 2f..8f, 5, "${s.passages}", { Engine.set { st -> st.copy(passages = it.toInt()) } })
     Hint("More pages and passages give better answers but use more context and take longer on the phone.")
-    OutlinedButton({ Engine.testSearch() }) { Text("Test search") }
+    OutlinedButton({ Engine.testSearch() }, enabled = Engine.searchTest != "Testing…") { Text("Test search") }
     if (Engine.searchTest.isNotEmpty()) Text(Engine.searchTest, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
 }

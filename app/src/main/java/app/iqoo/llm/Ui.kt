@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -59,121 +61,171 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.File
 import kotlin.concurrent.thread
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 enum class Screen { Chat, Chats, Models, Settings, Discover, Docs }
 
 @Composable
 fun App() {
-    var screen by remember { mutableStateOf(Screen.Chat) }
-    BackHandler(enabled = screen != Screen.Chat) {
-        screen = if (screen == Screen.Discover) Screen.Models else Screen.Chat
+    var screen by rememberSaveable { mutableStateOf(Screen.Chat) }
+    var draft by rememberSaveable(Engine.chatId) { mutableStateOf("") }
+    var image by rememberSaveable(Engine.chatId) { mutableStateOf<Uri?>(null) }
+
+    fun go(next: Screen) {
+        if (screen == Screen.Settings) Engine.persistSettings()
+        screen = next
+    }
+
+    BackHandler(enabled = screen != Screen.Chats) {
+        go(when (screen) {
+            Screen.Chat -> Screen.Chats
+            Screen.Discover -> Screen.Models
+            else -> Screen.Chat
+        })
     }
     when (screen) {
-        Screen.Chat -> ChatScreen { screen = it }
-        Screen.Chats -> ChatsScreen { screen = it }
-        Screen.Models -> ModelsScreen { screen = it }
-        Screen.Settings -> SettingsScreen { screen = it }
-        Screen.Discover -> DiscoverScreen { screen = it }
-        Screen.Docs -> DocsScreen { screen = it }
+        Screen.Chat -> ChatScreen(::go, draft, { draft = it }, image, { image = it })
+        Screen.Chats -> ChatsScreen(::go)
+        Screen.Models -> ModelsScreen(::go)
+        Screen.Settings -> SettingsScreen(::go)
+        Screen.Discover -> DiscoverScreen(::go)
+        Screen.Docs -> DocsScreen(::go)
     }
 }
 
-// ---------------------------------------------------------------- chat
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(go: (Screen) -> Unit) {
+private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -> Unit,
+                       image: Uri?, setImage: (Uri?) -> Unit) {
     val msgs = Engine.messages
     val listState = rememberLazyListState()
-    val lastLen = msgs.lastOrNull()?.content?.length ?: 0
-    LaunchedEffect(msgs.size, lastLen) {
-        if (msgs.isNotEmpty()) listState.scrollToItem(msgs.lastIndex, scrollOffset = 1_000_000)
+    val active = Engine.activeBackend
+    val follow = Engine.settings.autoScroll
+    val last = msgs.lastOrNull()
+    val update = if (follow) Triple(last?.content?.length, last?.reasoning?.length, last?.extra?.length) else null
+    LaunchedEffect(Engine.chatId, msgs.size, update) {
+        if (msgs.isNotEmpty()) listState.scrollToItem(msgs.size)
     }
-    var input by remember { mutableStateOf("") }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) setImage(uri)
+    }
 
     Scaffold(
-        modifier = Modifier.imePadding(),
         topBar = {
             TopAppBar(
                 title = {
                     Column(Modifier.clickable { go(Screen.Models) }) {
-                        Text(Engine.modelName ?: "No model", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        Text(Engine.modelName ?: "nkz's Inference", maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium)
-                        Text(Engine.status, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val context = if (Engine.activeContext > 0) " · ${Engine.activeContext} context" else ""
+                        val summary = when {
+                            active == null || Engine.loading -> Engine.status
+                            Engine.backendReport.isNotEmpty() -> "${active.label}$context · fallback"
+                            else -> active.label + context
+                        }
+                        Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 navigationIcon = { IconButton({ go(Screen.Chats) }) { Icon(Icons.Filled.Menu, "Chats") } },
                 actions = {
-                    IconButton({ Engine.newChat() }) { Icon(Icons.Filled.Add, "New chat") }
+                    IconButton({ Engine.newChat() }, enabled = !Engine.generating) { Icon(Icons.Filled.Add, "New chat") }
                     IconButton({ go(Screen.Settings) }) { Icon(Icons.Filled.Settings, "Settings") }
                 },
             )
         },
         bottomBar = {
-          Column {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PlainChip("Web", Engine.settings.webOn) { Engine.set { st -> st.copy(webOn = !st.webOn) }; Engine.persistSettings() }
-                PlainChip("Docs (${Engine.settings.enabledDocs.size})", Engine.settings.docsOn) {
-                    Engine.set { st -> st.copy(docsOn = !st.docsOn) }; Engine.persistSettings()
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(top = 8.dp)) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PlainChip("Web", Engine.settings.webOn) {
+                            Engine.set { it.copy(webOn = !it.webOn) }; Engine.persistSettings()
+                        }
+                        PlainChip("Docs (${Engine.settings.enabledDocs.size})", Engine.settings.docsOn) {
+                            Engine.set { it.copy(docsOn = !it.docsOn) }; Engine.persistSettings()
+                        }
+                        PlainChip("Manage docs", false) { go(Screen.Docs) }
+                        PlainChip("Think", Engine.settings.thinking) {
+                            Engine.set { it.copy(thinking = !it.thinking) }; Engine.persistSettings()
+                        }
+                        if (Engine.ready && Engine.projector != null) {
+                            PlainChip("Image", image != null) { imagePicker.launch(arrayOf("image/*")) }
+                        }
+                    }
+                    if (image != null) {
+                        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (Engine.projector == null) "The selected model needs an image projector." else "Image attached",
+                                Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            TextButton({ setImage(null) }) { Text("Remove") }
+                        }
+                    }
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = input,
+                            onValueChange = setInput,
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("Message") },
+                            maxLines = 6,
+                            shape = RoundedCornerShape(24.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        if (Engine.generating) {
+                            IconButton({ Engine.stop() }) { Icon(Icons.Filled.Close, "Stop response") }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    Engine.send(input, image)
+                                    setInput("")
+                                    setImage(null)
+                                },
+                                enabled = Engine.ready && input.isNotBlank() && (image == null || Engine.projector != null),
+                            ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
+                        }
+                    }
                 }
-                PlainChip("Manage docs", false) { go(Screen.Docs) }
             }
-            Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.Bottom) {
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    modifier = Modifier.weight(1f),
-                    placeholder = { Text("Message") },
-                    maxLines = 6,
-                    shape = RoundedCornerShape(24.dp),
-                )
-                Spacer(Modifier.size(8.dp))
-                if (Engine.generating) {
-                    IconButton({ Engine.stop() }) { Icon(Icons.Filled.Close, "Stop") }
-                } else {
-                    IconButton(
-                        onClick = { Engine.send(input); input = "" },
-                        enabled = Engine.ready && input.isNotBlank(),
-                    ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
-                }
-            }
-          }
         },
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize()) {
+        Column(Modifier.padding(pad).consumeWindowInsets(pad).fillMaxSize()) {
             Engine.nativeError?.let { Banner(it) }
             if (msgs.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        if (Engine.modelName == null) "Open Models to import a GGUF file, then load it."
-                        else "Ask anything. Everything runs on this phone.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (!Engine.ready && !Engine.loading) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Choose a model to start", style = MaterialTheme.typography.headlineSmall)
+                            Spacer(Modifier.height(12.dp))
+                            Button({ go(Screen.Models) }) { Text("Open models") }
+                        }
+                    } else {
+                        Text(if (Engine.loading) Engine.status else "Start a conversation",
+                            style = MaterialTheme.typography.headlineSmall)
+                    }
                 }
             } else {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(msgs.size) { i -> Bubble(msgs[i], i == msgs.lastIndex) }
-                    item {
-                        if (Engine.statsLine.isNotEmpty())
-                            Text(Engine.statsLine, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    items(msgs.size, key = { "${Engine.chatId}-$it" }) { i -> Bubble(msgs[i], i == msgs.lastIndex) }
+                    item("reply-footer") {
+                        Text(Engine.statsLine, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -184,22 +236,54 @@ fun ChatScreen(go: (Screen) -> Unit) {
 @Composable
 private fun Bubble(m: Msg, isLast: Boolean) {
     val user = m.role == "user"
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-        horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        Surface(
-            modifier = Modifier.widthIn(max = 340.dp),
-            shape = RoundedCornerShape(20.dp),
-            color = if (user) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = if (user) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-        ) {
-            SelectionContainer {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    val placeholder = if (isLast && Engine.generating && Engine.phase.isNotEmpty()) Engine.phase else "…"
-                    Text(m.content.ifEmpty { placeholder })
-                    if (m.extra.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(m.extra, style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val running = isLast && Engine.generating
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        horizontalAlignment = if (user) Alignment.End else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (m.reasoning.isNotEmpty() || m.thinking) {
+            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column(Modifier.widthIn(max = 360.dp)) {
+                    Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (m.thinking && running) "Thinking…" else "Reasoning", Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelLarge)
+                        Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                            if (expanded) "Hide reasoning" else "Show reasoning")
+                    }
+                    if (expanded && m.reasoning.isNotEmpty()) {
+                        SelectionContainer {
+                            MessageText(m.reasoning, Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (m.content.isNotBlank() || m.extra.isNotBlank() || (running && !m.thinking && m.reasoning.isEmpty())) {
+            Surface(
+                modifier = if (user) Modifier.widthIn(max = 340.dp) else Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                color = if (user) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                contentColor = if (user) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            ) {
+                SelectionContainer {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                        if (m.image.isNotEmpty()) {
+                            Text(m.image, style = MaterialTheme.typography.labelMedium)
+                            Spacer(Modifier.height(4.dp))
+                        }
+                        if (m.content.isNotBlank()) {
+                            if (user) Text(m.content) else MessageText(m.content)
+                        } else if (running && Engine.phase.isNotEmpty()) {
+                            Text(Engine.phase, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (m.extra.isNotEmpty()) {
+                            if (m.content.isNotEmpty()) Spacer(Modifier.height(8.dp))
+                            MessageText(m.extra, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }
@@ -222,10 +306,18 @@ fun Banner(text: String) {
 fun ChatsScreen(go: (Screen) -> Unit) {
     var refresh by remember { mutableIntStateOf(0) }
     var confirm by remember { mutableStateOf<String?>(null) }
-    val chats = remember(refresh) { Engine.store.listChats() }
+    val chats = remember(refresh, Engine.generating) { Engine.store.listChats() }
     Scaffold(topBar = {
-        TopAppBar(title = { Text("Chats") },
-            navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
+        TopAppBar(
+            title = { Text("Chats") },
+            navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Resume chat") } },
+            actions = {
+                IconButton({ Engine.newChat(); go(Screen.Chat) }, enabled = !Engine.generating) {
+                    Icon(Icons.Filled.Add, "New chat")
+                }
+                IconButton({ go(Screen.Settings) }) { Icon(Icons.Filled.Settings, "Settings") }
+            },
+        )
     }) { pad ->
         if (chats.isEmpty()) {
             Box(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -233,13 +325,13 @@ fun ChatsScreen(go: (Screen) -> Unit) {
             }
         } else LazyColumn(Modifier.padding(pad)) {
             items(chats, key = { it.id }) { c ->
-                Row(Modifier.fillMaxWidth().clickable { Engine.openChat(c.id); go(Screen.Chat) }
+                Row(Modifier.fillMaxWidth().clickable(enabled = !Engine.generating) { Engine.openChat(c.id); go(Screen.Chat) }
                     .padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(c.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (confirm == c.id) {
-                        TextButton({ Engine.store.deleteChat(c.id); if (Engine.chatId == c.id) Engine.newChat(); confirm = null; refresh++ }) { Text("Delete?") }
+                        TextButton({ Engine.store.deleteChat(c.id); if (Engine.chatId == c.id) Engine.newChat(); confirm = null; refresh++ }, enabled = !Engine.generating) { Text("Delete?") }
                     } else {
-                        IconButton({ confirm = c.id }) { Icon(Icons.Filled.Delete, "Delete chat") }
+                        IconButton({ confirm = c.id }, enabled = !Engine.generating) { Icon(Icons.Filled.Delete, "Delete chat") }
                     }
                 }
                 HorizontalDivider()
@@ -257,69 +349,113 @@ fun ModelsScreen(go: (Screen) -> Unit) {
     var importing by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<String?>(null) }
+    var projectorTarget by rememberSaveable { mutableStateOf<String?>(null) }
     val files = remember(refresh, Downloads.version) { Engine.store.listModels() }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
-            importing = "Importing… 0 MB"
-            message = null
-            thread {
-                try {
-                    Engine.store.importModel(uri) { bytes -> importing = "Importing… ${bytes shr 20} MB" }
-                } catch (e: Exception) {
-                    message = e.message ?: "Import failed."
-                }
+    fun importFrom(uri: Uri, target: File?) {
+        importing = "Importing…"
+        message = null
+        thread {
+            try {
+                val progress: (Long) -> Unit = { bytes -> importing = "Importing… ${bytes shr 20} MB" }
+                if (target != null) Engine.setProjector(target, Engine.store.importProjector(target, uri, progress))
+                else Engine.store.importModel(uri, progress)
+            } catch (e: Exception) {
+                message = e.message ?: "Import failed."
+            } finally {
                 importing = null
                 refresh++
             }
         }
     }
 
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) importFrom(uri, null)
+    }
+    val projectorPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        val target = projectorTarget
+        projectorTarget = null
+        if (uri != null && target != null) importFrom(uri, File(target))
+    }
+    val busy = Engine.loading || Engine.generating || importing != null
+
     Scaffold(topBar = {
         TopAppBar(title = { Text("Models") },
             navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            if (Engine.ready) {
+                Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(Engine.modelName.orEmpty(), style = MaterialTheme.typography.titleMedium,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text("${Engine.activeBackend?.label} · ${Engine.activeContext} context",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton({ Engine.unload() }, enabled = !busy) { Text("Unload") }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
             Button({ go(Screen.Discover) }, modifier = Modifier.fillMaxWidth()) { Text("Browse Hugging Face") }
             Spacer(Modifier.height(8.dp))
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = importing == null, modifier = Modifier.fillMaxWidth()) {
                 Text(importing ?: "Import a GGUF file")
             }
             message?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
-            Spacer(Modifier.height(8.dp))
-            Text("Models are copied into the app's private folder and removed if you uninstall the app.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(16.dp))
-            if (files.isEmpty()) {
-                Text("No models yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Section("On this device")
+            if (files.isEmpty()) Hint("Import or download a GGUF model to get started.")
+            files.forEach { file ->
+                val current = Engine.settings.lastModel == file.absolutePath && Engine.ready
+                val projector = Engine.settings.projectors[file.name]
+                ModelCard(file, current, confirm == file.name, busy, projector,
+                    onLoad = { Engine.loadModel(file); go(Screen.Chat) },
+                    onProjector = {
+                        projectorTarget = file.absolutePath
+                        projectorPicker.launch(arrayOf("*/*"))
+                    },
+                    onRemoveProjector = { Engine.setProjector(file, null) },
+                    onDelete = {
+                        if (confirm == file.name) {
+                            Engine.store.deleteModel(file)
+                            if (Engine.settings.lastModel == file.absolutePath) Engine.set { it.copy(lastModel = "") }
+                            Engine.setProjector(file, null)
+                            confirm = null
+                            refresh++
+                        } else confirm = file.name
+                    })
             }
-            files.forEach { f -> ModelCard(f, confirm == f.name, { confirm = it }, { refresh++ }, go) }
         }
     }
 }
 
 @Composable
-private fun ModelCard(f: File, confirming: Boolean, setConfirm: (String?) -> Unit, changed: () -> Unit, go: (Screen) -> Unit) {
-    val info = remember(f.path, f.length()) { Llm.ggufInfo(f.absolutePath) }
-    val current = Engine.settings.lastModel == f.absolutePath && Engine.activeBackend != null
+private fun ModelCard(file: File, current: Boolean, confirming: Boolean, busy: Boolean, projector: String?,
+                      onLoad: () -> Unit, onProjector: () -> Unit, onRemoveProjector: () -> Unit, onDelete: () -> Unit) {
+    val info by produceState<ModelInfo?>(null, file.absolutePath, file.lastModified(), Engine.initialized) {
+        if (Engine.initialized) value = withContext(Dispatchers.IO) { Llm.ggufInfo(file.absolutePath) }
+    }
+    val size = remember(file.path, file.length()) { Engine.store.modelParts(file).sumOf { it.length() } }
     Surface(Modifier.fillMaxWidth().padding(bottom = 12.dp), shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.padding(16.dp)) {
-            Text(f.name.removeSuffix(".gguf"), style = MaterialTheme.typography.titleMedium)
-            val sizeGb = f.length() / 1_073_741_824.0
-            val ctxK = info?.third?.takeIf { it > 0 }?.let { " · ${it / 1024}K trained context" } ?: ""
-            Text("%.2f GB · %s%s".format(sizeGb, info?.second?.ifEmpty { "unknown" } ?: "unknown", ctxK),
+            Text(info?.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension,
+                style = MaterialTheme.typography.titleMedium)
+            val ctx = info?.context?.takeIf { it > 0 }?.let { " · $it trained context" } ?: ""
+            Text(java.lang.String.format(java.util.Locale.US, "%.2f GB · %s%s", size / 1_073_741_824.0,
+                info?.architecture?.ifBlank { "GGUF" } ?: "GGUF", ctx),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(12.dp))
+            projector?.let { Hint("Image projector · ${File(it).name}") }
+            Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button({ Engine.loadModel(f); go(Screen.Chat) }, enabled = !Engine.loading && !Engine.generating) {
-                    Text(if (current) "Reload" else "Load")
-                }
-                if (confirming) {
-                    OutlinedButton({ Engine.store.deleteModel(f); setConfirm(null); changed() }) { Text("Delete?") }
-                } else {
-                    OutlinedButton({ setConfirm(f.name) }) { Text("Delete") }
-                }
+                Button(onLoad, enabled = Engine.initialized && !busy) { Text(if (current) "Reload" else "Load") }
+                OutlinedButton(onDelete, enabled = !current && !busy) { Text(if (confirming) "Delete model?" else "Delete") }
+            }
+            Row {
+                TextButton(onProjector, enabled = !busy) { Text(if (projector == null) "Add image projector" else "Replace projector") }
+                if (projector != null) TextButton(onRemoveProjector, enabled = !busy) { Text("Remove") }
             }
         }
     }
@@ -333,26 +469,56 @@ fun SettingsScreen(go: (Screen) -> Unit) {
     val s = Engine.settings
     Scaffold(topBar = {
         TopAppBar(title = { Text("Settings") },
-            navigationIcon = { IconButton({ Engine.persistSettings(); go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
+            navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
     }) { pad ->
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
             Section("Inference engine")
             Text("Backend", style = MaterialTheme.typography.labelLarge)
-            Choice(Backend.entries.toList(), s.backend, { it.name }) { Engine.set { st -> st.copy(backend = it) }; Engine.persistSettings() }
-            Hint("NPU falls back to GPU, then CPU, if it is unavailable. Detected: " +
-                (Engine.devices.joinToString { it.substringBefore('|') }.ifEmpty { "none yet" }))
+            val engineIdle = !Engine.loading && !Engine.generating
+            Choice(Backend.entries, s.backend, { it.label }, enabled = engineIdle, onSelect = Engine::selectBackend)
+            Hint("Auto tries Hexagon NPU, then Adreno GPU, then CPU. The chat header shows the backend actually in use.")
+            for (backend in listOf(Backend.NPU, Backend.GPU, Backend.CPU)) {
+                val device = Engine.devices.firstOrNull { it.backend == backend }
+                val status = when {
+                    backend == Backend.NPU -> Engine.npuStatus
+                    device != null -> "Detected · ${device.description.ifBlank { device.name }}"
+                    Engine.initialized -> "Unavailable"
+                    else -> "Checking…"
+                }
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Text(backend.label, Modifier.widthIn(min = 52.dp), style = MaterialTheme.typography.labelLarge)
+                    Text(status, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (Engine.backendReport.isNotEmpty()) Hint(Engine.backendReport)
             SliderRow("CPU threads", s.threads.toFloat(), 1f..8f, 6, "${s.threads}", { Engine.set { st -> st.copy(threads = it.toInt()) } })
-            Text("Context length", style = MaterialTheme.typography.labelLarge)
-            Choice(listOf(2048, 4096, 8192, 16384, 32768), s.contextLength, { "${it / 1024}K" }) { Engine.set { st -> st.copy(contextLength = it) }; Engine.persistSettings() }
+            Toggle("Automatic context length", s.contextLength == 0) { auto ->
+                Engine.set { it.copy(contextLength = if (auto) 0 else 4096) }
+                Engine.persistSettings()
+            }
+            if (s.contextLength == 0) {
+                val current = if (Engine.activeContext > 0) " Currently ${Engine.activeContext} tokens." else ""
+                Hint("Uses available RAM, GGUF size, and model context limits.$current")
+            } else {
+                Choice(listOf(2048, 4096, 8192, 16384, 32768), s.contextLength, { "${it / 1024}K" }) {
+                    Engine.set { st -> st.copy(contextLength = it) }
+                    Engine.persistSettings()
+                }
+            }
             Text("Batch size", style = MaterialTheme.typography.labelLarge)
             Choice(listOf(128, 256, 512, 1024), s.batch, { "$it" }) { Engine.set { st -> st.copy(batch = it) }; Engine.persistSettings() }
             Toggle("Flash attention", s.flashAttn) { Engine.set { st -> st.copy(flashAttn = it) }; Engine.persistSettings() }
             Toggle("8-bit KV cache (saves memory)", s.q8Kv) { Engine.set { st -> st.copy(q8Kv = it) }; Engine.persistSettings() }
             Toggle("Memory-map model file", s.mmap) { Engine.set { st -> st.copy(mmap = it) }; Engine.persistSettings() }
             Hint("Engine changes apply the next time a model is loaded.")
-            val file = File(s.lastModel)
-            OutlinedButton({ if (file.isFile) Engine.loadModel(file) },
-                enabled = file.isFile && !Engine.loading && !Engine.generating) { Text("Reload current model") }
+            if (Engine.ready) {
+                val file = File(s.lastModel)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton({ Engine.loadModel(file) }, enabled = file.isFile && engineIdle) { Text("Reload model") }
+                    TextButton({ Engine.unload() }, enabled = engineIdle) { Text("Unload model") }
+                }
+            }
 
             Section("Sampling")
             SliderRow("Temperature", s.temperature, 0f..2f, 39, "%.2f".format(s.temperature), { Engine.set { st -> st.copy(temperature = round2(it)) } })
@@ -367,6 +533,10 @@ fun SettingsScreen(go: (Screen) -> Unit) {
             Hint("Temperature 0 means always pick the most likely token.")
 
             Section("Behavior")
+            Toggle("Auto-scroll while answering", s.autoScroll) {
+                Engine.set { st -> st.copy(autoScroll = it) }
+                Engine.persistSettings()
+            }
             Toggle("Let the model think (reasoning models)", s.thinking) { Engine.set { st -> st.copy(thinking = it) }; Engine.persistSettings() }
             Text("System prompt", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
             OutlinedTextField(s.systemPrompt, { Engine.set { st -> st.copy(systemPrompt = it) } },
@@ -410,12 +580,13 @@ fun SliderRow(label: String, value: Float, range: ClosedFloatingPointRange<Float
 }
 
 @Composable
-fun <T> Choice(options: List<T>, selected: T, label: (T) -> String, onSelect: (T) -> Unit) {
+fun <T> Choice(options: List<T>, selected: T, label: (T) -> String, enabled: Boolean = true, onSelect: (T) -> Unit) {
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         options.forEachIndexed { i, o ->
             SegmentedButton(
                 selected = o == selected,
                 onClick = { onSelect(o) },
+                enabled = enabled,
                 shape = SegmentedButtonDefaults.itemShape(i, options.size),
                 icon = {},
             ) { Text(label(o), maxLines = 1) }
@@ -426,7 +597,7 @@ fun <T> Choice(options: List<T>, selected: T, label: (T) -> String, onSelect: (T
 /** A switch with no sliding animation. */
 @Composable
 fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(vertical = 10.dp),
+    Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange).padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f))
         Box(

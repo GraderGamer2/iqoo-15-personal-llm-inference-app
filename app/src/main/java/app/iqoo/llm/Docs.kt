@@ -56,6 +56,7 @@ object Extract {
     private const val MAX_BYTES = 40_000_000
     private var pdfReady = false
 
+    @Synchronized
     private fun initPdf(ctx: Context) {
         if (!pdfReady) { PDFBoxResourceLoader.init(ctx.applicationContext); pdfReady = true }
     }
@@ -63,7 +64,7 @@ object Extract {
     fun fromUri(ctx: Context, uri: Uri, name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
         if (ext == "pdf") {
-            val tmp = File(ctx.cacheDir, "import.pdf")
+            val tmp = File.createTempFile("import-", ".pdf", ctx.cacheDir)
             try {
                 val input = ctx.contentResolver.openInputStream(uri) ?: error("Cannot open the file.")
                 input.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
@@ -75,7 +76,7 @@ object Extract {
     }
 
     fun pdfBytes(ctx: Context, bytes: ByteArray): String {
-        val tmp = File(ctx.cacheDir, "web.pdf")
+        val tmp = File.createTempFile("web-", ".pdf", ctx.cacheDir)
         try { tmp.writeBytes(bytes); return pdfFile(ctx, tmp) } finally { tmp.delete() }
     }
 
