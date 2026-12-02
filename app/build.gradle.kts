@@ -12,10 +12,10 @@ android {
 
     defaultConfig {
         applicationId = "app.iqoo.llm"
-        minSdk = 34                       // iQOO 15 ships Android 16; nothing older matters
+        minSdk = 36                       // iQOO 15 ships Android 16
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.4.1"
+        versionCode = 6
+        versionName = "0.4.2"
         ndk { abiFilters += "arm64-v8a" }  // the phone's only ABI
     }
 
@@ -75,5 +75,8 @@ dependencies {
     implementation("androidx.compose.foundation:foundation:1.13.0")
     implementation("androidx.compose.material3:material3:1.5.0")
     implementation("androidx.compose.material:material-icons-core:1.7.8")
+    implementation("org.commonmark:commonmark:0.32.0")
+    implementation("org.commonmark:commonmark-ext-gfm-tables:0.32.0")
+    implementation("org.commonmark:commonmark-ext-gfm-strikethrough:0.32.0")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")   // PDF text extraction
 }

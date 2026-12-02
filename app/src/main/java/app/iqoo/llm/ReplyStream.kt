@@ -27,12 +27,16 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
         (listOf("</think>", "</analysis>") + prompt?.thinkingEnds.orEmpty())
             .filter { it.isNotEmpty() }.distinct().forEach { add(Marker(it, Action.END)) }
     }.sortedByDescending { it.text.length }
-    private val reasoningMarkers = markers.filter { it.action != Action.FENCE && it.action != Action.INLINE }
+    private val markersByStart = markers.groupBy { it.text.first() }
+    private val reasoningMarkersByStart = markers.filter { it.action != Action.FENCE && it.action != Action.INLINE }
+        .groupBy { it.text.first() }
     private var inReasoning = false
     private var sawBoundary = false
     private var inFence = false
     private var inCode = false
     private var finished = false
+    val thinking get() = inReasoning && !finished
+    val textLength get() = answer.length + reasoning.length
 
     init {
         val prefix = prompt?.assistantPrefix.orEmpty()
@@ -54,22 +58,24 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
 
     fun message(extra: String = "") = Msg(
         "assistant", answer.toString().let { if (finished) it.trimEnd() else it },
-        extra, reasoning.toString().trim(), thinking = inReasoning && !finished,
+        extra, reasoning.toString().trim(), thinking = thinking,
     )
 
     private fun drain(atEnd: Boolean) {
         var pos = 0
         while (pos < pending.length) {
+            val char = pending[pos]
             val candidates = when {
-                inReasoning -> reasoningMarkers
-                inFence -> fenceOnly
-                inCode -> tickOnly
-                else -> markers
+                inReasoning -> reasoningMarkersByStart[char]
+                inFence -> if (char == '`') fenceOnly else null
+                inCode -> if (char == '`') tickOnly else null
+                else -> markersByStart[char]
             }
             val remaining = pending.length - pos
-            val marker = candidates.firstOrNull { m -> matches(m.text, pos, minOf(remaining, m.text.length)) }
+            val marker = candidates?.firstOrNull { m -> matches(m.text, pos, minOf(remaining, m.text.length)) }
             if (marker == null) {
-                output().append(pending[pos++])
+                output().append(char)
+                pos++
                 continue
             }
             if (marker.text.length > remaining) {

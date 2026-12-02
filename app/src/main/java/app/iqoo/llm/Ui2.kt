@@ -8,6 +8,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,7 +54,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import java.io.File
+import java.util.Locale
 import kotlin.concurrent.thread
 
 private fun count(n: Long): String = when {
@@ -67,8 +68,6 @@ private fun netError(e: Throwable): String = when {
     e is HttpError -> "Hugging Face returned error ${e.code}."
     else -> "Could not reach Hugging Face. Check your connection."
 }
-
-private fun HfEntry.localName() = files.first().path.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
 
 // ---------------------------------------------------------------- Hugging Face browser
 
@@ -149,9 +148,9 @@ fun DiscoverScreen(go: (Screen) -> Unit) {
                 if (list != null && list.isEmpty()) {
                     Text("This repository has no downloadable GGUF files.", Modifier.padding(16.dp))
                 }
-                LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(list ?: emptyList(), key = { it.label }) { e -> EntryCard(sel.id, e) }
+                    items(list.orEmpty(), key = { Downloads.key(sel.id, it) }) { e -> EntryCard(sel.id, e) }
                 }
             }
         }
@@ -160,8 +159,11 @@ fun DiscoverScreen(go: (Screen) -> Unit) {
 
 @Composable
 private fun EntryCard(repo: String, e: HfEntry) {
-    val dl = Downloads.items.firstOrNull { it.key == "$repo/${e.label}" }
-    val onDisk = remember(Downloads.version, e.label) { File(Engine.store.modelsDir, e.localName()).isFile }
+    val key = Downloads.key(repo, e)
+    val dir = Engine.store.modelsDir
+    val dl = Downloads.items.firstOrNull { it.key == key }
+    val onDisk = remember(Downloads.version, e) { e.onDisk(dir) }
+    val partial = remember(Downloads.version, e) { e.canResume(repo, dir) }
     val gb = e.size / 1_073_741_824.0
     val fit = when {
         Engine.totalRamGb <= 0 -> ""
@@ -177,26 +179,92 @@ private fun EntryCard(repo: String, e: HfEntry) {
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(10.dp))
             when {
-                dl != null && !dl.finished -> {
-                    LinearProgressIndicator(progress = { if (dl.total > 0) (dl.done.toFloat() / dl.total).coerceIn(0f, 1f) else 0f },
-                        modifier = Modifier.fillMaxWidth())
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${dl.state} · %.2f of %.2f GB".format(dl.done / 1_073_741_824.0, dl.total / 1_073_741_824.0),
-                            Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                        TextButton({ dl.cancel.set(true) }) { Text("Pause") }
-                    }
-                }
+                dl?.phase?.active == true -> DownloadProgress(dl)
                 onDisk -> Text("Downloaded. Open it from Models.", color = MaterialTheme.colorScheme.primary)
-                else -> {
-                    if (dl != null) Text(dl.state, Modifier.padding(bottom = 6.dp), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error)
-                    Button({ Downloads.start(repo, e, Engine.store.modelsDir) }) {
-                        Text(if (File(Engine.store.modelsDir, e.localName() + ".part").exists()) "Resume download" else "Download")
+                dl != null && dl.phase != DownloadPhase.Complete -> DownloadProgress(dl)
+                else -> Button({ Downloads.start(repo, e, dir) }) {
+                    Text(if (partial) "Resume download" else "Download")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DownloadsScreen(go: (Screen) -> Unit) {
+    Scaffold(topBar = {
+        TopAppBar(title = { Text("Downloads") }, navigationIcon = {
+            IconButton({ go(Screen.Models) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+        })
+    }) { pad ->
+        val downloads = Downloads.items
+        if (downloads.isEmpty()) {
+            Column(Modifier.padding(pad).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Hint("Model downloads from Hugging Face will appear here.")
+                OutlinedButton({ go(Screen.Discover) }) { Text("Browse Hugging Face") }
+            }
+        } else {
+            LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(downloads, key = { it.key }) { download ->
+                    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(download.entry.label, style = MaterialTheme.typography.titleMedium)
+                            Hint(download.repo)
+                            DownloadProgress(download)
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun DownloadProgress(download: ModelDownload) {
+    val phase = download.phase
+    val done = download.done
+    val total = download.total
+    val progress = if (total > 0L) (done.toDouble() / total).coerceIn(0.0, 1.0) else 0.0
+    val status = when (phase) {
+        DownloadPhase.Downloading -> if (download.entry.files.size > 1) {
+            "Downloading part ${download.part} of ${download.entry.files.size}"
+        } else "Downloading"
+        DownloadPhase.Pausing -> "Pausing…"
+        DownloadPhase.Paused -> "Paused"
+        DownloadPhase.Complete -> "Saved in Models"
+        DownloadPhase.Failed -> download.error
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (total > 0L && (phase.active || done > 0L) && phase != DownloadPhase.Complete) {
+            LinearProgressIndicator(progress = { progress.toFloat() }, modifier = Modifier.fillMaxWidth())
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(status, style = MaterialTheme.typography.bodyMedium,
+                    color = if (phase == DownloadPhase.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                if (total > 0L && phase != DownloadPhase.Complete) {
+                    Hint("${downloadSize(done)} of ${downloadSize(total)} · ${(progress * 100).toInt()}%")
+                } else if (done > 0L) {
+                    Hint(downloadSize(done))
+                }
+            }
+            when (phase) {
+                DownloadPhase.Downloading -> TextButton({ Downloads.pause(download) }) { Text("Pause") }
+                DownloadPhase.Paused -> TextButton({ Downloads.resume(download) }) { Text("Resume") }
+                DownloadPhase.Failed -> TextButton({ Downloads.resume(download) }) { Text("Retry") }
+                else -> Unit
+            }
+        }
+    }
+}
+
+private fun downloadSize(bytes: Long): String = when {
+    bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
+    bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
+    else -> String.format(Locale.US, "%.0f KB", bytes / 1_000.0)
 }
 
 // ---------------------------------------------------------------- documents

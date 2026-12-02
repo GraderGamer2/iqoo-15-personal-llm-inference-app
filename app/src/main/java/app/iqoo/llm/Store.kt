@@ -128,12 +128,22 @@ class AppStore(private val ctx: Context) {
     }
 
     // ---- models ----
-    fun listModels(): List<File> =
-        modelsDir.listFiles { f -> f.isFile && f.name.endsWith(".gguf", ignoreCase = true) &&
-            (shard.matchEntire(f.name)?.groupValues?.get(2)?.toIntOrNull() ?: 1) == 1 }
-            ?.sortedBy { it.name.lowercase() } ?: emptyList()
-
     private val shard = Regex("(.*)-(\\d{5})-of-(\\d{5})\\.gguf", RegexOption.IGNORE_CASE)
+
+    fun listModels(): List<File> {
+        val files = modelsDir.listFiles { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }.orEmpty()
+        val matches = files.mapNotNull { file -> shard.matchEntire(file.name)?.let { file to it } }.toMap()
+        val groups = matches.values.groupBy { it.groupValues[1] to it.groupValues[3] }
+        val complete = groups.filterValues { parts ->
+            val count = parts.first().groupValues[3].toInt()
+            val indices = parts.map { it.groupValues[2].toInt() }.toSet()
+            indices.size == count && indices.all { it in 1..count }
+        }.keys
+        return files.filter { file ->
+            val (_, prefix, index, total) = matches[file]?.groupValues ?: return@filter true
+            index == "00001" && (prefix to total) in complete
+        }.sortedBy { it.name.lowercase() }
+    }
 
     fun modelParts(file: File): List<File> {
         val match = shard.matchEntire(file.name) ?: return listOf(file)

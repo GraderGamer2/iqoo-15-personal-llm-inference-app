@@ -357,12 +357,20 @@ object Engine {
                     }
                     messages[messages.lastIndex] = displayed()
                     var lastUpdate = 0L
+                    var lastThinking = output.thinking
                     val stream = Utf8Stream { piece ->
                         output.add(piece)
                         val now = SystemClock.elapsedRealtime()
-                        if (now - lastUpdate >= 64) {
+                        // Longer replies cost more to snapshot and render. Publish transitions immediately.
+                        val interval = when {
+                            output.textLength >= 16_000 -> 240L
+                            output.textLength >= 4_000 -> 120L
+                            else -> 64L
+                        }
+                        if (output.thinking != lastThinking || now - lastUpdate >= interval) {
                             messages[messages.lastIndex] = displayed()
                             lastUpdate = now
+                            lastThinking = output.thinking
                         }
                     }
                     val rc = Llm.generate(prompt.value.text, s.maxTokens, reasonLimit, stream, pixels)

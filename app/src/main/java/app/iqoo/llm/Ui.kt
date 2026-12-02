@@ -6,10 +6,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -58,16 +60,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,9 +81,10 @@ import androidx.compose.ui.unit.dp
 import java.io.File
 import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class Screen { Chat, Chats, Models, Settings, Discover, Docs }
+enum class Screen { Chat, Chats, Models, Settings, Discover, Downloads, Docs }
 
 @Composable
 fun App() {
@@ -93,7 +100,7 @@ fun App() {
     BackHandler(enabled = screen != Screen.Chats) {
         go(when (screen) {
             Screen.Chat -> Screen.Chats
-            Screen.Discover -> Screen.Models
+            Screen.Discover, Screen.Downloads -> Screen.Models
             else -> Screen.Chat
         })
     }
@@ -103,6 +110,7 @@ fun App() {
         Screen.Models -> ModelsScreen(::go)
         Screen.Settings -> SettingsScreen(::go)
         Screen.Discover -> DiscoverScreen(::go)
+        Screen.Downloads -> DownloadsScreen(::go)
         Screen.Docs -> DocsScreen(::go)
     }
 }
@@ -112,13 +120,26 @@ fun App() {
 private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -> Unit,
                        image: Uri?, setImage: (Uri?) -> Unit) {
     val msgs = Engine.messages
-    val listState = rememberLazyListState()
+    val chatId = Engine.chatId
+    val listState = key(chatId) { rememberLazyListState() }
+    val scope = rememberCoroutineScope()
     val active = Engine.activeBackend
-    val follow = Engine.settings.autoScroll
-    val last = msgs.lastOrNull()
-    val update = if (follow) Triple(last?.content?.length, last?.reasoning?.length, last?.extra?.length) else null
-    LaunchedEffect(Engine.chatId, msgs.size, update) {
-        if (msgs.isNotEmpty()) listState.scrollToItem(msgs.size)
+    var following by rememberSaveable(chatId) { mutableStateOf(true) }
+    var expandedReasoning by rememberSaveable(chatId) { mutableStateOf(intArrayOf()) }
+    val reasoningTarget by remember(chatId) {
+        derivedStateOf {
+            expandedReasoning.lastOrNull { msgs.getOrNull(it)?.hasReasoning == true }
+                ?: msgs.indexOfLast { it.hasReasoning }
+        }
+    }
+    val canJumpToLatest by remember(listState) { derivedStateOf { listState.canScrollForward } }
+    LaunchedEffect(listState, msgs.size) {
+        if (following && msgs.isNotEmpty()) listState.scrollToItem(msgs.size)
+    }
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) following = false
+        }
     }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) setImage(uri)
@@ -151,6 +172,31 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
         bottomBar = {
             Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(top = 8.dp)) {
+                    val target = reasoningTarget
+                    val showLatest = canJumpToLatest && (!following || !Engine.settings.autoScroll)
+                    if (target >= 0 || showLatest) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween) {
+                            if (target >= 0) {
+                                TextButton({
+                                    following = false
+                                    scope.launch { listState.scrollToItem(target) }
+                                }) {
+                                    Icon(Icons.Filled.KeyboardArrowUp, null)
+                                    Text("Jump to reasoning")
+                                }
+                            } else Spacer(Modifier.size(0.dp))
+                            if (showLatest) {
+                                TextButton({
+                                    following = true
+                                    scope.launch { listState.scrollToItem(msgs.size) }
+                                }) {
+                                    Icon(Icons.Filled.KeyboardArrowDown, null)
+                                    Text("Latest")
+                                }
+                            }
+                        }
+                    }
                     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PlainChip("Web", Engine.settings.webOn) {
@@ -189,6 +235,7 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                         } else {
                             IconButton(
                                 onClick = {
+                                    following = true
                                     Engine.send(input, image)
                                     setInput("")
                                     setImage(null)
@@ -222,7 +269,22 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(msgs.size, key = { "${Engine.chatId}-$it" }) { i -> Bubble(msgs[i], i == msgs.lastIndex) }
+                    items(msgs.size, key = { "$chatId-$it" }) { i ->
+                        val last = i == msgs.lastIndex
+                        val trackHeight = if (last && Engine.settings.autoScroll) {
+                            Modifier.onSizeChanged {
+                                if (following && !listState.isScrollInProgress) listState.requestScrollToItem(msgs.size)
+                            }
+                        } else Modifier
+                        val expanded = i in expandedReasoning
+                        Bubble(msgs[i], last, expanded, trackHeight) {
+                            if (expanded) expandedReasoning = expandedReasoning.filter { it != i }.toIntArray()
+                            else {
+                                following = false
+                                expandedReasoning += i
+                            }
+                        }
+                    }
                     item("reply-footer") {
                         Text(Engine.statsLine, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -233,20 +295,21 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
     }
 }
 
+private val Msg.hasReasoning: Boolean get() = reasoning.isNotEmpty() || thinking
+
 @Composable
-private fun Bubble(m: Msg, isLast: Boolean) {
+private fun Bubble(m: Msg, isLast: Boolean, expanded: Boolean, modifier: Modifier, toggleReasoning: () -> Unit) {
     val user = m.role == "user"
     val running = isLast && Engine.generating
-    var expanded by rememberSaveable { mutableStateOf(false) }
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        modifier.fillMaxWidth().padding(horizontal = 12.dp),
         horizontalAlignment = if (user) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        if (m.reasoning.isNotEmpty() || m.thinking) {
+        if (m.hasReasoning) {
             Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.widthIn(max = 360.dp)) {
-                    Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(12.dp),
+                    Row(Modifier.fillMaxWidth().clickable(onClick = toggleReasoning).padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text(if (m.thinking && running) "Thinking…" else "Reasoning", Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge)
@@ -276,7 +339,7 @@ private fun Bubble(m: Msg, isLast: Boolean) {
                             Spacer(Modifier.height(4.dp))
                         }
                         if (m.content.isNotBlank()) {
-                            if (user) Text(m.content) else MessageText(m.content)
+                            if (user) Text(m.content) else MessageText(m.content, style = MaterialTheme.typography.bodyLarge)
                         } else if (running && Engine.phase.isNotEmpty()) {
                             Text(Engine.phase, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -350,7 +413,10 @@ fun ModelsScreen(go: (Screen) -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<String?>(null) }
     var projectorTarget by rememberSaveable { mutableStateOf<String?>(null) }
-    val files = remember(refresh, Downloads.version) { Engine.store.listModels() }
+    val files by produceState(emptyList<File>(), refresh, Downloads.version) {
+        value = withContext(Dispatchers.IO) { Engine.store.listModels() }
+    }
+    val activeDownloads by remember { derivedStateOf { Downloads.items.count { it.phase.active } } }
 
     fun importFrom(uri: Uri, target: File?) {
         importing = "Importing…"
@@ -380,34 +446,45 @@ fun ModelsScreen(go: (Screen) -> Unit) {
     val busy = Engine.loading || Engine.generating || importing != null
 
     Scaffold(topBar = {
-        TopAppBar(title = { Text("Models") },
-            navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
-    }) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-            if (Engine.ready) {
-                Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(Engine.modelName.orEmpty(), style = MaterialTheme.typography.titleMedium,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text("${Engine.activeBackend?.label} · ${Engine.activeContext} context",
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        TextButton({ Engine.unload() }, enabled = !busy) { Text("Unload") }
-                    }
+        TopAppBar(
+            title = { Text("Models") },
+            navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+            actions = {
+                TextButton({ go(Screen.Downloads) }) {
+                    Text(if (activeDownloads > 0) "Downloads ($activeDownloads)" else "Downloads")
                 }
-                Spacer(Modifier.height(12.dp))
+            },
+        )
+    }) { pad ->
+        LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+            item("model-actions") {
+                Column {
+                    if (Engine.ready) {
+                        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer) {
+                            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(Engine.modelName.orEmpty(), style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text("${Engine.activeBackend?.label} · ${Engine.activeContext} context",
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton({ Engine.unload() }, enabled = !busy) { Text("Unload") }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
+                    Button({ go(Screen.Discover) }, modifier = Modifier.fillMaxWidth()) { Text("Browse Hugging Face") }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = importing == null, modifier = Modifier.fillMaxWidth()) {
+                        Text(importing ?: "Import a GGUF file")
+                    }
+                    message?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
+                    Section("On this device")
+                    if (files.isEmpty()) Hint("Import or download a GGUF model to get started.")
+                }
             }
-            Button({ go(Screen.Discover) }, modifier = Modifier.fillMaxWidth()) { Text("Browse Hugging Face") }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = importing == null, modifier = Modifier.fillMaxWidth()) {
-                Text(importing ?: "Import a GGUF file")
-            }
-            message?.let { Text(it, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.error) }
-            Section("On this device")
-            if (files.isEmpty()) Hint("Import or download a GGUF model to get started.")
-            files.forEach { file ->
+            items(files, key = { it.absolutePath }, contentType = { "gguf" }) { file ->
                 val current = Engine.settings.lastModel == file.absolutePath && Engine.ready
                 val projector = Engine.settings.projectors[file.name]
                 ModelCard(file, current, confirm == file.name, busy, projector,
@@ -434,18 +511,22 @@ fun ModelsScreen(go: (Screen) -> Unit) {
 @Composable
 private fun ModelCard(file: File, current: Boolean, confirming: Boolean, busy: Boolean, projector: String?,
                       onLoad: () -> Unit, onProjector: () -> Unit, onRemoveProjector: () -> Unit, onDelete: () -> Unit) {
-    val info by produceState<ModelInfo?>(null, file.absolutePath, file.lastModified(), Engine.initialized) {
-        if (Engine.initialized) value = withContext(Dispatchers.IO) { Llm.ggufInfo(file.absolutePath) }
+    val initialized = Engine.initialized
+    val details by produceState<Pair<Long, ModelInfo?>?>(null, file.absolutePath, file.lastModified(), initialized) {
+        value = withContext(Dispatchers.IO) {
+            val size = Engine.store.modelParts(file).sumOf { it.length() }
+            size to if (initialized) Llm.ggufInfo(file.absolutePath) else null
+        }
     }
-    val size = remember(file.path, file.length()) { Engine.store.modelParts(file).sumOf { it.length() } }
+    val info = details?.second
+    val size = details?.first?.let { String.format(java.util.Locale.US, "%.2f GB · ", it / 1_073_741_824.0) }.orEmpty()
     Surface(Modifier.fillMaxWidth().padding(bottom = 12.dp), shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.padding(16.dp)) {
             Text(info?.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension,
                 style = MaterialTheme.typography.titleMedium)
             val ctx = info?.context?.takeIf { it > 0 }?.let { " · $it trained context" } ?: ""
-            Text(java.lang.String.format(java.util.Locale.US, "%.2f GB · %s%s", size / 1_073_741_824.0,
-                info?.architecture?.ifBlank { "GGUF" } ?: "GGUF", ctx),
+            Text(size + (info?.architecture?.ifBlank { "GGUF" } ?: "GGUF") + ctx,
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             projector?.let { Hint("Image projector · ${File(it).name}") }
             Spacer(Modifier.height(8.dp))

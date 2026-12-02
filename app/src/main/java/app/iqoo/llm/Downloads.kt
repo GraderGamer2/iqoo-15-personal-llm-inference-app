@@ -1,5 +1,7 @@
 package app.iqoo.llm
 
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -11,43 +13,96 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-class Dl(val key: String, val title: String, val total: Long) {
+enum class DownloadPhase(val active: Boolean = false) {
+    Downloading(true), Pausing(true), Paused, Complete, Failed
+}
+
+class ModelDownload(val repo: String, val entry: HfEntry, val dir: File) {
+    val key = Downloads.key(repo, entry)
+    val total = entry.size.takeIf { entry.files.all { it.size > 0 } } ?: 0L
     var done by mutableLongStateOf(0L)
-    var state by mutableStateOf("Starting…")
-    var finished by mutableStateOf(false)
-    val cancel = AtomicBoolean(false)
+        internal set
+    var part by mutableIntStateOf(1)
+        internal set
+    var phase by mutableStateOf(DownloadPhase.Downloading)
+        internal set
+    var error by mutableStateOf("")
+        internal set
+    internal val cancel = AtomicBoolean(false)
 }
 
 /** Model downloads run on plain threads inside the app process and resume from ".part" files. */
 object Downloads {
-    val items = mutableStateListOf<Dl>()
-    var version by mutableIntStateOf(0)   // bumps whenever a download ends, so lists can refresh
+    private val queue = mutableStateListOf<ModelDownload>()
+    val items: List<ModelDownload> get() = queue
+    var version by mutableIntStateOf(0)
+        private set
+    private val main = Handler(Looper.getMainLooper())
+
+    fun key(repo: String, entry: HfEntry) = "$repo/${entry.files.first().path}"
+
+    fun pause(download: ModelDownload) {
+        if (download.phase != DownloadPhase.Downloading) return
+        download.phase = DownloadPhase.Pausing
+        download.cancel.set(true)
+    }
+
+    fun resume(download: ModelDownload) = start(download.repo, download.entry, download.dir)
 
     fun start(repo: String, entry: HfEntry, dir: File) {
-        val key = repo + "/" + entry.label
-        if (items.any { it.key == key && !it.finished }) return
-        items.removeAll { it.key == key }
-        val dl = Dl(key, entry.label, entry.size)
-        items.add(dl)
+        val download = ModelDownload(repo, entry, dir)
+        if (queue.any { it.key == download.key && it.phase.active }) return
+        val conflicting = queue.any { other ->
+            other.phase.active && other.dir == dir &&
+                other.entry.files.any { writing -> entry.files.any { it.localName == writing.localName } }
+        }
+        val previous = queue.firstOrNull { it.key == download.key }
+        if (previous != null) {
+            download.done = previous.done
+            download.part = previous.part
+            queue.remove(previous)
+        }
+        queue.add(0, download)
+        if (conflicting) {
+            download.error = "Another download is using the same filename."
+            download.phase = DownloadPhase.Failed
+            return
+        }
         thread {
-            try {
-                var base = 0L
-                for ((i, f) in entry.files.withIndex()) {
-                    dl.state = if (entry.files.size > 1) "Downloading part ${i + 1} of ${entry.files.size}" else "Downloading"
-                    Hf.download(repo, f.path, dir, dl.cancel) { d -> dl.done = base + d }
-                    base += f.size
-                    dl.done = base
+            var done = 0L
+            var error = ""
+            val newPhase = try {
+                for ((index, file) in entry.files.withIndex()) {
+                    if (download.cancel.get()) throw CancellationException()
+                    val base = done
+                    main.post { download.part = index + 1 }
+                    val saved = Hf.download(repo, file, dir, download.cancel) { bytes ->
+                        val count = base + bytes
+                        main.post { download.done = count }
+                    }
+                    done = base + saved.length()
+                    val count = done
+                    main.post { download.done = count }
                 }
-                dl.state = "Done"
-            } catch (e: CancellationException) {
-                dl.state = "Paused. Tap Download to resume."
-            } catch (e: HttpError) {
-                dl.state = if (e.code == 401 || e.code == 403) "This model is gated and needs a Hugging Face login." else "Server error ${e.code}"
+                DownloadPhase.Complete
+            } catch (_: CancellationException) {
+                DownloadPhase.Paused
             } catch (e: Exception) {
-                dl.state = "Failed: ${e.message ?: "network error"}. Tap Download to resume."
+                error = when (e) {
+                    is HttpError -> when (e.code) {
+                        401, 403 -> "This model is gated and needs a Hugging Face login."
+                        429 -> "Hugging Face is rate limiting downloads. Try again in a minute."
+                        else -> "Server error ${e.code}."
+                    }
+                    else -> e.message ?: "Could not download the model."
+                }
+                if (download.cancel.get()) DownloadPhase.Paused else DownloadPhase.Failed
             }
-            dl.finished = true
-            version++
+            main.post {
+                download.error = error
+                download.phase = newPhase
+                version++
+            }
         }
     }
 }
