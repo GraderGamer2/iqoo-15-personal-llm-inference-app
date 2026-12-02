@@ -262,7 +262,7 @@ private fun Bubble(m: Msg, isLast: Boolean) {
             }
         }
 
-        if (m.content.isNotBlank() || m.extra.isNotBlank() || (running && !m.thinking && m.reasoning.isEmpty())) {
+        if (m.content.isNotBlank() || m.extra.isNotBlank() || (running && !m.thinking)) {
             Surface(
                 modifier = if (user) Modifier.widthIn(max = 340.dp) else Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -501,9 +501,8 @@ fun SettingsScreen(go: (Screen) -> Unit) {
                 val current = if (Engine.activeContext > 0) " Currently ${Engine.activeContext} tokens." else ""
                 Hint("Uses available RAM, GGUF size, and model context limits.$current")
             } else {
-                Choice(listOf(2048, 4096, 8192, 16384, 32768), s.contextLength, { "${it / 1024}K" }) {
+                TokenLimit("Context length", s.contextLength, contextChoices) {
                     Engine.set { st -> st.copy(contextLength = it) }
-                    Engine.persistSettings()
                 }
             }
             Text("Batch size", style = MaterialTheme.typography.labelLarge)
@@ -528,9 +527,16 @@ fun SettingsScreen(go: (Screen) -> Unit) {
             SliderRow("Repeat penalty", s.repeatPenalty, 1f..2f, 19, "%.2f".format(s.repeatPenalty), { Engine.set { st -> st.copy(repeatPenalty = round2(it)) } })
             Text("Repeat window (tokens)", style = MaterialTheme.typography.labelLarge)
             Choice(listOf(0, 64, 128, 256), s.repeatLastN, { "$it" }) { Engine.set { st -> st.copy(repeatLastN = it) }; Engine.persistSettings() }
-            Text("Max reply length (tokens)", style = MaterialTheme.typography.labelLarge)
-            Choice(listOf(256, 512, 1024, 2048, 4096), s.maxTokens, { "$it" }) { Engine.set { st -> st.copy(maxTokens = it) }; Engine.persistSettings() }
             Hint("Temperature 0 means always pick the most likely token.")
+
+            Section("Response length")
+            TokenLimit("Max reply tokens", s.maxTokens, replyChoices) {
+                Engine.set { st -> st.copy(maxTokens = it) }
+            }
+            TokenLimit("Max reasoning tokens", s.reasoningTokens, reasoningChoices) {
+                Engine.set { st -> st.copy(reasoningTokens = it) }
+            }
+            Hint("Think has a separate budget. The loaded context must fit your chat, excerpts, reasoning, and reply.")
 
             Section("Behavior")
             Toggle("Auto-scroll while answering", s.autoScroll) {
@@ -554,6 +560,14 @@ fun SettingsScreen(go: (Screen) -> Unit) {
 }
 
 private fun round2(v: Float) = Math.round(v * 100f) / 100f
+
+@Composable
+private fun TokenLimit(label: String, value: Int, choices: List<Int>, onSelect: (Int) -> Unit) {
+    val index = choices.indexOfLast { it <= value }.coerceAtLeast(0)
+    SliderRow(label, index.toFloat(), 0f..choices.lastIndex.toFloat(), choices.size - 2, "$value", {
+        onSelect(choices[Math.round(it).coerceIn(0, choices.lastIndex)])
+    })
+}
 
 @Composable
 fun Section(title: String) {

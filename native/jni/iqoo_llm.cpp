@@ -23,6 +23,7 @@
 #include "gguf.h"
 #include "chat.h"
 #include "log.h"
+#include "reasoning-budget.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
@@ -31,13 +32,18 @@ namespace {
 struct State {
     llama_model *            model = nullptr;
     llama_context *          ctx   = nullptr;
-    llama_sampler *          smpl  = nullptr;
     const llama_vocab *      vocab = nullptr;
     llama_batch_ext *        batch = nullptr;
     common_chat_templates_ptr tmpls;
     std::unique_ptr<mtmd_context, decltype(&mtmd_free)> vision{nullptr, mtmd_free};
     std::string projectorPath;
     std::vector<std::string> outputMarkers;
+    std::string assistantPrefix;
+    std::string thinkingStart;
+    std::vector<std::string> thinkingEnds;
+    bool harmony = false;
+    std::string countedPrompt;
+    llama_tokens countedTokens;
     std::vector<llama_token> cache;  // tokens currently held in the KV cache (sequence 0)
     int nBatch = 512;
     int nCtx   = 0;
@@ -94,31 +100,38 @@ int64_t nowUs() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-void rebuildSampler() {
-    if (g.smpl) { llama_sampler_free(g.smpl); g.smpl = nullptr; }
-    g.smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+using Sampler = std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>;
+
+Sampler textSampler() {
+    Sampler chain{llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free};
     if (g.repeat != 1.0f && g.repeatLastN != 0 && g.vocab) {
-        llama_sampler_chain_add(g.smpl, llama_sampler_init_penalties(
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_penalties(
             llama_vocab_n_tokens(g.vocab), g.repeatLastN, g.repeat, 0.0f, 0.0f));
     }
     if (g.temp <= 0.0f) {
-        llama_sampler_chain_add(g.smpl, llama_sampler_init_greedy());
-        return;
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+        return chain;
     }
-    if (g.topK > 0)    llama_sampler_chain_add(g.smpl, llama_sampler_init_top_k(g.topK));
-    if (g.topP < 1.0f) llama_sampler_chain_add(g.smpl, llama_sampler_init_top_p(g.topP, 1));
-    if (g.minP > 0.0f) llama_sampler_chain_add(g.smpl, llama_sampler_init_min_p(g.minP, 1));
-    llama_sampler_chain_add(g.smpl, llama_sampler_init_temp(g.temp));
-    llama_sampler_chain_add(g.smpl, llama_sampler_init_dist(g.seed));
+    if (g.topK > 0)    llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(g.topK));
+    if (g.topP < 1.0f) llama_sampler_chain_add(chain.get(), llama_sampler_init_top_p(g.topP, 1));
+    if (g.minP > 0.0f) llama_sampler_chain_add(chain.get(), llama_sampler_init_min_p(g.minP, 1));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(g.temp));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(g.seed));
+    return chain;
 }
 
 void unloadAll() {
-    if (g.smpl)  { llama_sampler_free(g.smpl);   g.smpl  = nullptr; }
     if (g.batch) { llama_batch_ext_free(g.batch); g.batch = nullptr; }
     g.tmpls.reset();
     g.vision.reset();
     g.projectorPath.clear();
     g.outputMarkers.clear();
+    g.assistantPrefix.clear();
+    g.thinkingStart.clear();
+    g.thinkingEnds.clear();
+    g.harmony = false;
+    g.countedPrompt.clear();
+    g.countedTokens.clear();
     if (g.ctx)   { llama_free(g.ctx);            g.ctx   = nullptr; }
     if (g.model) { llama_model_free(g.model);    g.model = nullptr; }
     g.vocab = nullptr;
@@ -139,6 +152,81 @@ std::vector<llama_token> tokenize(const std::string & text, bool addSpecial) {
     }
     toks.resize(n > 0 ? (size_t) n : 0);
     return toks;
+}
+
+bool addPromptBos(const std::string & text) {
+    if (!llama_vocab_get_add_bos(g.vocab)) return false;
+    const auto bos = llama_vocab_bos(g.vocab);
+    const char * tag = bos == LLAMA_TOKEN_NULL ? nullptr : llama_vocab_get_text(g.vocab, bos);
+    return !tag || !*tag || text.rfind(tag, 0) != 0;
+}
+
+bool hasTagToken(const std::string & tag) {
+    const auto ids = tokenize(tag, false);
+    return ids.size() == 1 && tag == llama_vocab_get_text(g.vocab, ids.front());
+}
+
+void updateReasoningFormat(const common_chat_params & prompt) {
+    g.assistantPrefix = prompt.generation_prompt;
+    g.thinkingStart = prompt.thinking_start_tag;
+    g.thinkingEnds = prompt.thinking_end_tags;
+    if (g.harmony) {
+        g.thinkingStart = "<|channel|>analysis<|message|>";
+        g.thinkingEnds = {"<|channel|>final<|message|>"};
+    } else if (g.thinkingStart.empty() || g.thinkingEnds.empty()) {
+        for (const auto & tags : {std::pair{"<think>", "</think>"}, std::pair{"<analysis>", "</analysis>"}}) {
+            if (g.assistantPrefix.find(tags.first) == std::string::npos &&
+                    !(hasTagToken(tags.first) && hasTagToken(tags.second))) continue;
+            g.thinkingStart = tags.first;
+            g.thinkingEnds = {tags.second};
+            break;
+        }
+    }
+    g.outputMarkers = {"<think>", "</think>", "<analysis>", "</analysis>",
+        "<|start|>", "<|channel|>", "<|message|>", "<|end|>"};
+    g.outputMarkers.push_back(g.thinkingStart);
+    g.outputMarkers.insert(g.outputMarkers.end(), g.thinkingEnds.begin(), g.thinkingEnds.end());
+}
+
+struct GenerationLimits {
+    int reply;
+    int total;
+    Sampler reasoning{nullptr, llama_sampler_free};
+};
+
+GenerationLimits makeLimits(int capacity, int requestedReply, int requestedReasoning) {
+    const int reply = requestedReply > 0 ? std::min(capacity, requestedReply) : capacity;
+    if (g.thinkingStart.empty() || g.thinkingEnds.empty()) return {reply, reply};
+
+    auto start = tokenize(g.thinkingStart, false);
+    std::vector<llama_tokens> ends;
+    for (const auto & end : g.thinkingEnds) {
+        auto ids = tokenize(end, false);
+        if (!ids.empty()) ends.push_back(std::move(ids));
+    }
+    if (start.empty() || ends.empty()) return {reply, reply};
+
+    const auto forced = g.harmony
+        ? tokenize("<|end|><|start|>assistant<|channel|>final<|message|>", false)
+        : ends.front();
+    if (forced.empty()) return {reply, reply};
+    const auto opening = g.assistantPrefix.rfind(g.thinkingStart);
+    const bool alreadyThinking = opening != std::string::npos &&
+        std::none_of(g.thinkingEnds.begin(), g.thinkingEnds.end(), [&](const auto & end) {
+            return g.assistantPrefix.find(end, opening + g.thinkingStart.size()) != std::string::npos;
+        });
+    // Keep space for the delimiter and a visible reply even when a long prompt squeezes the window.
+    const int bridgeTokens = (int) (start.size() + forced.size()) + 8;
+    const int reservedReply = std::min(reply, std::max(128, capacity / 2));
+    const int reasoning = std::clamp(requestedReasoning, 0, std::max(0, capacity - reservedReply - bridgeTokens));
+    const int total = std::min(capacity, reply + reasoning + bridgeTokens);
+    return {reply, total, Sampler{common_reasoning_budget_init(g.vocab, {start}, ends, forced, reasoning,
+        alreadyThinking ? REASONING_BUDGET_COUNTING : REASONING_BUDGET_IDLE), llama_sampler_free}};
+}
+
+bool thinkingState(common_reasoning_budget_state state) {
+    return state == REASONING_BUDGET_COUNTING || state == REASONING_BUDGET_WAITING_UTF8 ||
+        state == REASONING_BUDGET_FORCING;
 }
 
 }  // namespace
@@ -250,13 +338,13 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
     if (!g.ctx) { unloadAll(); return -2; }
 
     g.vocab  = llama_model_get_vocab(g.model);
+    g.harmony = hasTagToken("<|channel|>") && hasTagToken("<|return|>") && hasTagToken("<|message|>");
     g.nBatch = nBatch;
     g.nCtx   = (int) llama_n_ctx(g.ctx);
     g.batch  = llama_batch_ext_init(g.ctx);
     if (!g.batch) { unloadAll(); return -2; }
     llama_set_abort_callback(g.ctx, abortCb, nullptr);
     try { g.tmpls = common_chat_templates_init(g.model, ""); } catch (...) { g.tmpls.reset(); }
-    rebuildSampler();
     return 0;
 } catch (const std::exception &) {
     unloadAll();
@@ -280,7 +368,6 @@ JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeSetSampling(
     g.temp = temp; g.topK = topK; g.topP = topP; g.minP = minP;
     g.repeat = repeat; g.repeatLastN = repeatLastN;
     g.seed = seed < 0 ? LLAMA_DEFAULT_SEED : (uint32_t) seed;
-    rebuildSampler();
 }
 
 // ---- helpers for the app ----------------------------------------------------
@@ -307,13 +394,10 @@ JNIEXPORT jobjectArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
             env->DeleteLocalRef(c);
         }
         const auto out = common_chat_templates_apply(g.tmpls.get(), in);
-        g.outputMarkers = {"<think>", "</think>", "<analysis>", "</analysis>",
-            "<|start|>", "<|channel|>", "<|message|>", "<|end|>"};
-        g.outputMarkers.push_back(out.thinking_start_tag);
-        g.outputMarkers.insert(g.outputMarkers.end(), out.thinking_end_tags.begin(), out.thinking_end_tags.end());
+        updateReasoningFormat(out);
 
-        std::vector<std::string> fields = {out.prompt.str(), out.generation_prompt, out.thinking_start_tag};
-        fields.insert(fields.end(), out.thinking_end_tags.begin(), out.thinking_end_tags.end());
+        std::vector<std::string> fields = {out.prompt.str(), g.assistantPrefix, g.thinkingStart};
+        fields.insert(fields.end(), g.thinkingEnds.begin(), g.thinkingEnds.end());
         jclass bytes = env->FindClass("[B");
         if (!bytes) return nullptr;
         auto result = env->NewObjectArray((jsize) fields.size(), bytes, nullptr);
@@ -333,7 +417,9 @@ JNIEXPORT jobjectArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
 
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeCountTokens(JNIEnv * env, jobject, jbyteArray text) {
     if (!g.vocab) return -1;
-    return (jint) tokenize(toStr(env, text), false).size();
+    g.countedPrompt = toStr(env, text);
+    g.countedTokens = tokenize(g.countedPrompt, addPromptBos(g.countedPrompt));
+    return (jint) g.countedTokens.size();
 }
 
 JNIEXPORT jboolean JNICALL Java_app_iqoo_llm_Llm_nativeLoadProjector(
@@ -409,23 +495,20 @@ JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeStats(JNIEnv * env, jo
 // ---- generation ---------------------------------------------------------------
 // prompt: full, already-templated conversation. The KV cache is reused for any shared prefix.
 // sink:   object with `boolean onToken(byte[] utf8)`; return false to stop.
-// returns generated token count (>= 0) or: -1 not loaded, -5 prompt too long,
-//         -6 aborted while reading the prompt, -7 decode failure, -8 callback threw.
+// 0 = model stop, 1 = reply limit, 2 = context limit.
+// -1 not loaded, -5 prompt too long, -6 stopped, -7 decode failure, -8 callback failure.
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
-        JNIEnv * env, jobject, jbyteArray promptBytes, jint maxTokens, jobject sink,
+        JNIEnv * env, jobject, jbyteArray promptBytes, jint maxReply, jint maxReasoning, jobject sink,
         jbyteArray pixels, jint width, jint height) try {
     if (!g.ctx || !g.model || !g.batch) return -1;
     g.promptTokens = g.promptTps = g.genTokens = g.genTps = 0;
     if (g_stop.load()) return -6;
 
     const std::string prompt = toStr(env, promptBytes);
-    bool addSpecial = llama_vocab_get_add_bos(g.vocab);
-    const llama_token bos = llama_vocab_bos(g.vocab);
-    if (addSpecial && bos != LLAMA_TOKEN_NULL) {
-        const char * bt = llama_vocab_get_text(g.vocab, bos);
-        if (bt && *bt && prompt.rfind(bt, 0) == 0) addSpecial = false;  // template already starts with BOS
-    }
-    const auto toks = tokenize(prompt, addSpecial);
+    const bool addSpecial = addPromptBos(prompt);
+    const auto toks = prompt == g.countedPrompt ? std::move(g.countedTokens) : tokenize(prompt, addSpecial);
+    g.countedPrompt.clear();
+    g.countedTokens.clear();
     const bool hasImage = pixels != nullptr;
     int nPrompt = (int) toks.size();
     std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks{nullptr, mtmd_input_chunks_free};
@@ -449,8 +532,7 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
     }
     if (nPrompt < 1 || nPrompt >= g.nCtx - 1) return -5;
     const int capacity = g.nCtx - nPrompt - 1;
-    const int budget = maxTokens > 0 ? std::min(capacity, (int) maxTokens) : capacity;
-    if (budget <= 0) return -5;
+    auto limits = makeLimits(capacity, maxReply, maxReasoning);
 
     // reuse the longest shared prefix with what is already in the KV cache
     size_t common = 0;
@@ -462,6 +544,7 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         common = 0;
     }
     g.cache.resize(common);
+    if (!hasImage) g.cache.reserve(toks.size() + limits.total);
 
     // ---- prompt processing ----
     const int64_t t0 = nowUs();
@@ -484,7 +567,7 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
             llama_memory_clear(mem, false);
             return g_stop.load() ? -6 : -7;
         }
-        for (size_t j = i; j < end; j++) g.cache.push_back(toks[j]);
+        g.cache.insert(g.cache.end(), toks.begin() + i, toks.begin() + end);
         i = end;
         if (g_stop.load()) return -6;
     }
@@ -495,20 +578,55 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
 
     // ---- generation ----
     jclass    cls = env->GetObjectClass(sink);
+    if (!cls) return -8;
     jmethodID mid = env->GetMethodID(cls, "onToken", "([B)Z");
+    env->DeleteLocalRef(cls);
     if (!mid) return -8;
 
-    llama_sampler_reset(g.smpl);
+    auto base = textSampler();
     const size_t keep = g.repeatLastN > 0 ? (size_t) g.repeatLastN : 0;
     for (size_t i = toks.size() > keep ? toks.size() - keep : 0; i < toks.size(); i++)
-        llama_sampler_accept(g.smpl, toks[i]);
+        llama_sampler_accept(base.get(), toks[i]);
+    // Prime only the repetition penalties with the historical text. The reasoning
+    // sampler starts from the live assistant prefix, independent of earlier turns.
+    auto * reasoning = limits.reasoning.get();
+    Sampler sampling{llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free};
+    if (reasoning) llama_sampler_chain_add(sampling.get(), limits.reasoning.release());
+    llama_sampler_chain_add(sampling.get(), base.release());
+
+    std::string pending;
+    int64_t lastFlush = 0;
+    auto flush = [&]() -> int {
+        if (pending.empty()) return 1;
+        jbyteArray arr = toBytes(env, pending);
+        if (!arr) return -8;
+        const bool keepGoing = env->CallBooleanMethod(sink, mid, arr) != JNI_FALSE;
+        env->DeleteLocalRef(arr);
+        pending.clear();
+        lastFlush = nowUs();
+        return env->ExceptionCheck() ? -8 : keepGoing ? 1 : 0;
+    };
 
     int produced = 0;
+    int visible = 0;
+    int finish = 0;
+    bool forcedAfterStop = false;
+    const auto harmonyEnd = g.harmony ? tokenize("<|end|>", false) : llama_tokens{};
     char buf[256];
     const int64_t g0 = nowUs();
-    while (produced < budget && !g_stop.load()) {
-        llama_token tok = llama_sampler_sample(g.smpl, g.ctx, -1);
-        if (llama_vocab_is_eog(g.vocab, tok)) break;
+    while (produced < limits.total && visible < limits.reply && !g_stop.load()) {
+        const auto before = common_reasoning_budget_get_state(reasoning);
+        const llama_token tok = llama_sampler_sample(sampling.get(), g.ctx, -1);
+        const auto after = common_reasoning_budget_get_state(reasoning);
+        const bool endTag = thinkingState(before) && common_reasoning_budget_get_end_match(reasoning);
+        const bool betweenChannels = thinkingState(before) && harmonyEnd.size() == 1 && tok == harmonyEnd.front();
+        if (llama_vocab_is_eog(g.vocab, tok) && before != REASONING_BUDGET_FORCING && !endTag && !betweenChannels) {
+            if (!forcedAfterStop && (after == REASONING_BUDGET_FORCING || common_reasoning_budget_force(reasoning))) {
+                forcedAfterStop = true;
+                continue;
+            }
+            break;
+        }
 
         std::string piece;
         int32_t n = llama_token_to_piece(g.vocab, tok, buf, (int32_t) sizeof(buf), 0, true);
@@ -527,28 +645,35 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         if (llama_process(g.ctx, LLAMA_PROCESS_TYPE_DECODE, g.batch) != 0) {
             g.cache.clear();
             llama_memory_clear(mem, false);
-            return g_stop.load() ? produced : -7;
+            const int sent = flush();
+            return sent < 0 ? sent : g_stop.load() ? -6 : -7;
         }
         if (!hasImage) g.cache.push_back(tok);
         ++g.ctxUsed;
         produced++;
-        if (llama_vocab_is_control(g.vocab, tok) && !piece.empty() &&
+        const bool control = llama_vocab_is_control(g.vocab, tok);
+        if (control && !piece.empty() &&
                 std::none_of(g.outputMarkers.begin(), g.outputMarkers.end(), [&](const auto & marker) {
                     return marker.find(piece) != std::string::npos;
                 })) continue;
         if (!piece.empty()) {
-            jbyteArray arr = toBytes(env, piece);
-            if (!arr) return -8;
-            const jboolean keepGoing = env->CallBooleanMethod(sink, mid, arr);
-            env->DeleteLocalRef(arr);
-            if (env->ExceptionCheck()) return -8;
-            if (!keepGoing) break;
+            if (!control && !thinkingState(before) && !thinkingState(after)) visible++;
+            pending += piece;
+            if (pending.size() >= 1024 || nowUs() - lastFlush >= 24000) {
+                const int sent = flush();
+                if (sent <= 0) return sent == 0 ? -6 : sent;
+            }
         }
     }
+    const int sent = flush();
     const int64_t g1 = nowUs();
     g.genTokens = (float) produced;
     g.genTps    = g1 > g0 ? (float) produced * 1e6f / (float) (g1 - g0) : 0.0f;
-    return produced;
+    if (sent <= 0) return sent == 0 ? -6 : sent;
+    if (g_stop.load()) return -6;
+    if (produced >= capacity) finish = 2;
+    else if (visible >= limits.reply || produced >= limits.total) finish = 1;
+    return finish;
 } catch (const std::exception &) {
     if (g.ctx) llama_memory_clear(llama_get_memory(g.ctx), false);
     g.cache.clear();

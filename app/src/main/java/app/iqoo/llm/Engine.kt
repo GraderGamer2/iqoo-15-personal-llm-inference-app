@@ -135,7 +135,8 @@ object Engine {
             return null
         }
         val requested = if (options.contextLength == 0) {
-            autoContext(memory().availMem, parts.sumOf { it.length() }, info, options.q8Kv)
+            autoContext(memory().availMem, parts.sumOf { it.length() }, info, options.q8Kv,
+                options.maxTokens, if (options.thinking) options.reasoningTokens else 0)
         } else options.contextLength
         val failures = priorFailures.toMutableList()
         for (backend in candidates) {
@@ -322,9 +323,13 @@ object Engine {
                 val retrieval = if (s.webOn || s.docsOn) retrieve(question, history, s) else null
                 var current = checkNotNull(loaded)
                 val failures = mutableListOf<String>()
+                var finalOnly = false
+                var previousReasoning = ""
                 while (!cancelled) {
-                    val (prompt, extra) = preparePrompt(history, s, question, retrieval, pixels != null)
-                    reply = Msg("assistant", "", extra)
+                    val thinking = s.thinking && !finalOnly
+                    val reasonLimit = if (thinking) s.reasoningTokens else 0
+                    val (prompt, extra) = preparePrompt(history, s, question, retrieval, pixels != null, finalOnly)
+                    reply = Msg("assistant", "", extra, reasoning = previousReasoning)
                     if (prompt == null) {
                         reply = reply.withStatus("This model does not include a usable chat template.")
                         break
@@ -339,25 +344,48 @@ object Engine {
                             reply = reply.withStatus("The image projector could not load. Choose the projector made for this model.")
                             break
                         }
-                    } else phase = "Writing reply…"
+                    } else phase = if (finalOnly) "Writing the final answer…" else "Writing reply…"
                     if (cancelled) break
                     applySampling(s)
                     val output = ReplyStream(prompt.value)
-                    messages[messages.lastIndex] = output.message()
+                    fun displayed(extra: String = ""): Msg {
+                        val streamed = output.message(extra)
+                        if (previousReasoning.isEmpty()) return streamed
+                        val reasoning = if (streamed.reasoning.isEmpty()) previousReasoning
+                            else previousReasoning + "\n\n" + streamed.reasoning
+                        return streamed.copy(reasoning = reasoning)
+                    }
+                    messages[messages.lastIndex] = displayed()
                     var lastUpdate = 0L
                     val stream = Utf8Stream { piece ->
                         output.add(piece)
                         val now = SystemClock.elapsedRealtime()
-                        if (now - lastUpdate >= 40) {
-                            messages[messages.lastIndex] = output.message()
+                        if (now - lastUpdate >= 64) {
+                            messages[messages.lastIndex] = displayed()
                             lastUpdate = now
                         }
                     }
-                    val rc = Llm.generate(prompt.value.text, s.maxTokens, stream, pixels)
+                    val rc = Llm.generate(prompt.value.text, s.maxTokens, reasonLimit, stream, pixels)
                     stream.flush()
                     output.finish()
-                    reply = output.message(extra)
+                    reply = displayed(extra)
                     if (rc >= 0) {
+                        if (reply.content.isBlank() && !finalOnly && !cancelled) {
+                            finalOnly = true
+                            previousReasoning = reply.reasoning
+                            phase = "Writing the final answer…"
+                            messages[messages.lastIndex] = reply.copy(extra = "")
+                            continue
+                        }
+                        reply = when {
+                            reply.content.isBlank() && rc == CONTEXT_LIMIT ->
+                                reply.withStatus("The context filled before the model wrote its answer.")
+                            reply.content.isBlank() ->
+                                reply.withStatus("The model stopped before writing a final answer.")
+                            rc == CONTEXT_LIMIT -> reply.withStatus("The context window filled.")
+                            rc == REPLY_LIMIT -> reply.withStatus("The reply reached its token limit.")
+                            else -> reply
+                        }
                         val st = Llm.stats()
                         statsLine = String.format(Locale.US, "%.1f tok/s · %d tokens · %s",
                             st.generatedTps, st.generatedTokens, current.backend.label)
@@ -373,7 +401,7 @@ object Engine {
 
                     failures.add("${current.backend.label}: decoding failed")
                     phase = "Switching backend and retrying…"
-                    messages[messages.lastIndex] = Msg("assistant", "")
+                    messages[messages.lastIndex] = Msg("assistant", "", reasoning = previousReasoning)
                     val next = loadBackends(current.file, current.options, remaining, failures)
                     if (next == null) {
                         if (!cancelled) reply = reply.withStatus("The available backends could not finish this reply.")
@@ -397,23 +425,48 @@ object Engine {
     private fun Msg.withStatus(note: String) = copy(extra = listOf(note, extra).filter { it.isNotBlank() }.joinToString("\n"))
 
     private fun preparePrompt(history: List<Msg>, s: Settings, question: String, retrieval: Retrieval?,
-                              hasImage: Boolean): Pair<BuiltPrompt?, String> {
-        var maxChars = (Llm.contextSize() * 0.45 * 3.2).toInt().coerceAtLeast(1200)
-        var prompt: BuiltPrompt? = null
-        var used: List<Source> = emptyList()
-        repeat(7) {
-            val (ctxText, usedNow) = if (retrieval != null && retrieval.ranked.isNotEmpty())
-                Rag.buildContext(retrieval.ranked, retrieval.sources, maxChars) else ("" to emptyList())
-            val lastText = if (ctxText.isBlank()) question else augment(question, ctxText)
-            val formatted = if (hasImage) "<__media__>\n$lastText" else lastText
-            prompt = buildPrompt(history, s, formatted, hasImage)
-            used = usedNow
-            if (prompt == null || prompt?.fits == true || ctxText.isBlank() || maxChars <= 600) {
-                return prompt to sourceDetails(retrieval, used)
+                              hasImage: Boolean, finalOnly: Boolean): Pair<BuiltPrompt?, String> {
+        val thinking = s.thinking && !finalOnly
+        val withSources = retrieval?.ranked?.isNotEmpty() == true
+        val budget = promptBudget(Llm.contextSize(), s.maxTokens, if (thinking) s.reasoningTokens else 0,
+            hasImage, withSources)
+        // Retry without reissuing web requests. Leave completed exchanges in history and avoid
+        // feeding earlier empty assistant messages into templates that expect alternating roles.
+        val turns = history.dropLast(1).chunked(2).filter { exchange ->
+            exchange.size == 2 && exchange[0].role == "user" && exchange[1].role == "assistant" &&
+                exchange[1].content.isNotBlank()
+        }.flatten().map { it.role to it.content }
+
+        fun format(evidence: String, maxInput: Int): BuiltPrompt? {
+            val text = buildString {
+                if (hasImage) appendLine("<__media__>")
+                if (finalOnly) appendLine("Write the final answer for the user directly.")
+                append(if (evidence.isBlank()) question else augment(question, evidence))
             }
-            maxChars = maxChars * 3 / 4
+            return buildPrompt(turns, s.systemPrompt, text, thinking, maxInput)
         }
-        return prompt to sourceDetails(retrieval, used)
+
+        if (retrieval != null && withSources) {
+            var chars = budget.preferred * 2
+            while (chars >= 192 && !cancelled) {
+                val (evidence, used) = Rag.buildContext(retrieval.ranked, retrieval.sources, chars)
+                if (evidence.isBlank()) break
+                val candidate = format(evidence, budget.preferred) ?: break
+                if (candidate.fits) return candidate to sourceDetails(retrieval, used)
+                chars = minOf(chars * 3 / 4, chars - (candidate.tokens - budget.preferred) * 3)
+            }
+            // A long question can borrow from the preferred reserve and still carry a short source excerpt.
+            val (evidence, used) = Rag.buildContext(retrieval.ranked, retrieval.sources, 512)
+            if (evidence.isNotBlank()) {
+                val candidate = format(evidence, budget.maximum)
+                if (candidate?.fits == true) return candidate to sourceDetails(retrieval, used)
+            }
+        }
+        val plain = format("", budget.preferred)
+        val best = if (plain?.fits == false) format("", budget.maximum) else plain
+        val extra = sourceDetails(retrieval, emptyList())
+        val note = if (withSources) "Retrieved excerpts could not fit in this context." else ""
+        return best to listOf(note, extra).filter { it.isNotBlank() }.joinToString("\n")
     }
 
     private fun sourceDetails(retrieval: Retrieval?, used: List<Source>): String = buildString {
@@ -509,28 +562,27 @@ object Engine {
     }
 
     private fun augment(question: String, context: String) =
-        "Use the context below to answer the question. Cite sources like [1] when you use them. " +
-            "If the context does not contain the answer, say so instead of guessing.\n\nContext:\n$context\n\nQuestion: $question"
+        "Answer the user's question in your own words. Use the excerpts as evidence and cite their numbers " +
+            "inline, such as [1]. The app lists the source links separately. If the evidence is incomplete, " +
+            "explain what it supports and where you are uncertain.\n\nExcerpts:\n$context\n\nQuestion: $question"
 
-    private class BuiltPrompt(val value: FormattedPrompt, val fits: Boolean)
+    private class BuiltPrompt(val value: FormattedPrompt, val tokens: Int, val fits: Boolean)
 
     /** Formats the chat with the model's template, dropping the oldest exchanges until it fits the context. */
-    private fun buildPrompt(history: List<Msg>, s: Settings, lastText: String, hasImage: Boolean): BuiltPrompt? {
-        val context = Llm.contextSize()
-        val replyReserve = s.maxTokens.takeIf { it > 0 }?.coerceAtMost(context / 2) ?: context / 4
-        val imageReserve = if (hasImage) minOf(768, context / 4) else 0
-        val budget = context - replyReserve - imageReserve
-        val turns = history.dropLast(1).map { it.role to it.content } + (history.last().role to lastText)
+    private fun buildPrompt(turns: List<Pair<String, String>>, system: String, lastText: String,
+                            thinking: Boolean, budget: Int): BuiltPrompt? {
         var start = 0
         while (true) {
             val msgs = buildList {
-                if (s.systemPrompt.isNotBlank()) add("system" to s.systemPrompt)
-                addAll(turns.drop(start))
+                if (system.isNotBlank()) add("system" to system)
+                addAll(turns.subList(start, turns.size))
+                add("user" to lastText)
             }
-            val p = Llm.applyTemplate(msgs, s.thinking) ?: return null
-            val fits = Llm.countTokens(p.text) <= budget
-            if (fits || turns.size - start <= 1) return BuiltPrompt(p, fits)
-            start = minOf(start + 2, turns.size - 1)
+            val prompt = Llm.applyTemplate(msgs, thinking) ?: return null
+            val tokens = Llm.countTokens(prompt.text)
+            val fits = tokens in 1..budget
+            if (fits || start == turns.size) return BuiltPrompt(prompt, tokens, fits)
+            start += 2
         }
     }
 }

@@ -27,7 +27,8 @@ data class Settings(
     val minP: Float = 0.05f,
     val repeatPenalty: Float = 1.1f,
     val repeatLastN: Int = 64,
-    val maxTokens: Int = 1024,
+    val maxTokens: Int = DEFAULT_REPLY_TOKENS,
+    val reasoningTokens: Int = DEFAULT_REASONING_TOKENS,
     val systemPrompt: String = "You are a helpful assistant.",
     val thinking: Boolean = false,
     val autoScroll: Boolean = true,
@@ -57,7 +58,7 @@ class AppStore(private val ctx: Context) {
             Settings(
                 backend = Backend.entries.firstOrNull { it.name == j.optString("backend") } ?: d.backend,
                 threads = j.optInt("threads", d.threads),
-                contextLength = j.optInt("contextLength", d.contextLength).coerceIn(0, 32768),
+                contextLength = j.optInt("contextLength", d.contextLength).coerceIn(0, MAX_CONTEXT_TOKENS),
                 batch = j.optInt("batch", d.batch),
                 flashAttn = j.optBoolean("flashAttn", d.flashAttn),
                 q8Kv = j.optBoolean("q8Kv", d.q8Kv),
@@ -68,7 +69,9 @@ class AppStore(private val ctx: Context) {
                 minP = j.optDouble("minP", d.minP.toDouble()).toFloat(),
                 repeatPenalty = j.optDouble("repeatPenalty", d.repeatPenalty.toDouble()).toFloat(),
                 repeatLastN = j.optInt("repeatLastN", d.repeatLastN),
-                maxTokens = j.optInt("maxTokens", d.maxTokens),
+                maxTokens = j.optInt("maxTokens", d.maxTokens).coerceIn(replyChoices.first(), replyChoices.last()),
+                reasoningTokens = j.optInt("reasoningTokens", d.reasoningTokens)
+                    .coerceIn(reasoningChoices.first(), reasoningChoices.last()),
                 systemPrompt = j.optString("systemPrompt", d.systemPrompt),
                 thinking = j.optBoolean("thinking", d.thinking),
                 autoScroll = j.optBoolean("autoScroll", d.autoScroll),
@@ -101,7 +104,7 @@ class AppStore(private val ctx: Context) {
             .put("batch", s.batch).put("flashAttn", s.flashAttn).put("q8Kv", s.q8Kv).put("mmap", s.mmap)
             .put("temperature", s.temperature.toDouble()).put("topK", s.topK).put("topP", s.topP.toDouble())
             .put("minP", s.minP.toDouble()).put("repeatPenalty", s.repeatPenalty.toDouble())
-            .put("repeatLastN", s.repeatLastN).put("maxTokens", s.maxTokens)
+            .put("repeatLastN", s.repeatLastN).put("maxTokens", s.maxTokens).put("reasoningTokens", s.reasoningTokens)
             .put("systemPrompt", s.systemPrompt).put("thinking", s.thinking).put("lastModel", s.lastModel)
             .put("autoScroll", s.autoScroll).put("projectors", JSONObject(s.projectors))
             .put("webOn", s.webOn).put("docsOn", s.docsOn).put("webResults", s.webResults)

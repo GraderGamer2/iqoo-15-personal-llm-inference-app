@@ -27,6 +27,7 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
         (listOf("</think>", "</analysis>") + prompt?.thinkingEnds.orEmpty())
             .filter { it.isNotEmpty() }.distinct().forEach { add(Marker(it, Action.END)) }
     }.sortedByDescending { it.text.length }
+    private val reasoningMarkers = markers.filter { it.action != Action.FENCE && it.action != Action.INLINE }
     private var inReasoning = false
     private var sawBoundary = false
     private var inFence = false
@@ -37,8 +38,8 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
         val prefix = prompt?.assistantPrefix.orEmpty()
         val lastTransition = markers.filter { it.action in listOf(Action.START, Action.END, Action.FINAL) }
             .maxByOrNull { prefix.lastIndexOf(it.text) }
-        inReasoning = lastTransition != null && lastTransition.action == Action.START && prefix.contains(lastTransition.text)
-        sawBoundary = inReasoning
+        sawBoundary = lastTransition != null && prefix.contains(lastTransition.text)
+        inReasoning = sawBoundary && lastTransition?.action == Action.START
     }
 
     fun add(piece: String) {
@@ -60,6 +61,7 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
         var pos = 0
         while (pos < pending.length) {
             val candidates = when {
+                inReasoning -> reasoningMarkers
                 inFence -> fenceOnly
                 inCode -> tickOnly
                 else -> markers

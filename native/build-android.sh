@@ -17,6 +17,7 @@ test "$(grep -c '^build_htp_skel(v' ggml/src/ggml-hexagon/CMakeLists.txt)" = 1
 cmake --preset arm64-android-snapdragon-release -B build \
     -DCMAKE_C_FLAGS="$arm_flags" -DCMAKE_CXX_FLAGS="$arm_flags" \
     -DANDROID_STL=c++_shared -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="$arm_arch" \
+    -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_CPU_KLEIDIAI=ON \
     -DGGML_BACKEND_DL=ON \
     -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_MTMD=ON -DMTMD_VIDEO=OFF -DLLAMA_SUBPROCESS=OFF \
     -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF \

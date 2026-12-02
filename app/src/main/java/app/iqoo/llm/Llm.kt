@@ -1,6 +1,6 @@
 package app.iqoo.llm
 
-/** Receives generated text as raw UTF-8 bytes (a character can be split across tokens). Return false to stop. */
+/** Receives generated UTF-8 chunks. A character may span chunks. Return false to stop. */
 fun interface TokenSink { fun onToken(utf8: ByteArray): Boolean }
 
 enum class Backend(val id: Int, val label: String) {
@@ -27,6 +27,9 @@ data class Stats(
     val contextUsed: Int,
 )
 
+internal const val REPLY_LIMIT = 1
+internal const val CONTEXT_LIMIT = 2
+
 /** Thin, log-free wrapper over the native llama.cpp bridge. Not thread-safe except [stop]. */
 object Llm {
     init { System.loadLibrary("iqoo_llm") }
@@ -47,7 +50,7 @@ object Llm {
     private external fun nativeGgufInfo(path: ByteArray): ByteArray?
     private external fun nativeStats(): FloatArray
     private external fun nativeLoadProjector(path: ByteArray, threads: Int): Boolean
-    private external fun nativeGenerate(prompt: ByteArray, maxTokens: Int, sink: TokenSink,
+    private external fun nativeGenerate(prompt: ByteArray, maxReply: Int, maxReasoning: Int, sink: TokenSink,
                                         pixels: ByteArray?, width: Int, height: Int): Int
 
     // ---- API ----
@@ -98,7 +101,7 @@ object Llm {
     fun stats(): Stats = nativeStats().let { Stats(it[0].toInt(), it[1], it[2].toInt(), it[3], it[4].toInt()) }
     fun loadProjector(path: String, threads: Int) = nativeLoadProjector(path.toByteArray(), threads)
 
-    /** Runs a full templated prompt; reuses the KV cache for any shared prefix. Returns tokens generated, or a negative error. */
-    internal fun generate(prompt: String, maxTokens: Int, sink: TokenSink, image: ChatImage? = null): Int =
-        nativeGenerate(prompt.toByteArray(), maxTokens, sink, image?.rgb, image?.width ?: 0, image?.height ?: 0)
+    /** Shares KV for matching prefixes. Returns the stop reason, or a negative error. */
+    internal fun generate(prompt: String, maxReply: Int, maxReasoning: Int, sink: TokenSink, image: ChatImage? = null): Int =
+        nativeGenerate(prompt.toByteArray(), maxReply, maxReasoning, sink, image?.rgb, image?.width ?: 0, image?.height ?: 0)
 }

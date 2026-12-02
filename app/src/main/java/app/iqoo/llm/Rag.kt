@@ -71,10 +71,14 @@ object Rag {
     /** Top [k] passages by BM25, at most [perSource] from any one source. */
     fun rank(passages: List<Passage>, query: String, k: Int, perSource: Int = 3): List<Passage> {
         if (passages.isEmpty()) return emptyList()
-        val q = tokens(query).distinct()
+        val q = tokens(query).toSet()
         if (q.isEmpty()) return passages.take(k)
-        val tf = passages.map { p -> HashMap<String, Int>().also { m -> tokens(p.text).forEach { t -> m[t] = (m[t] ?: 0) + 1 } } }
-        val len = tf.map { it.values.sum() }
+        val len = IntArray(passages.size)
+        val tf = passages.mapIndexed { index, passage ->
+            val terms = tokens(passage.text)
+            len[index] = terms.size
+            terms.asSequence().filter { it in q }.groupingBy { it }.eachCount()
+        }
         val avg = (len.sum().toDouble() / passages.size).coerceAtLeast(1.0)
         val df = HashMap<String, Int>()
         for (m in tf) for (t in m.keys) df[t] = (df[t] ?: 0) + 1
@@ -109,14 +113,15 @@ object Rag {
         val order = ArrayList<Int>()
         val sb = StringBuilder()
         for (p in ranked) {
-            if (p.src !in order) order.add(p.src)
-            val n = order.indexOf(p.src) + 1
-            val block = "[$n] ${sources[p.src].label}\n${p.text.trim()}\n\n"
-            if (sb.length + block.length > maxChars) {
-                if (sb.isEmpty()) sb.append(block.take(maxChars))
-                break
-            }
-            sb.append(block)
+            val text = p.text.trim()
+            if (text.isEmpty()) continue
+            val existing = order.indexOf(p.src)
+            val n = if (existing >= 0) existing + 1 else order.size + 1
+            val heading = "[$n] ${sources[p.src].label}\n"
+            val room = maxChars - sb.length - heading.length - 2
+            if (room <= 0 || (text.length > room && sb.isNotEmpty())) break
+            if (existing < 0) order.add(p.src)
+            sb.append(heading).append(text, 0, minOf(room, text.length)).append("\n\n")
         }
         return sb.toString().trim() to order.map { sources[it] }
     }
