@@ -1,5 +1,11 @@
 package app.iqoo.llm
 
+enum class NpuPowerProfile(val id: Int, val label: String, val description: String) {
+    BURST(0, "Burst", "Highest clock targets for short runs. Uses the most power."),
+    SUSTAINED_HIGH(1, "Sustained high", "High performance with dynamic clock scaling for longer runs."),
+    BALANCED(2, "Balanced", "Lower clock targets to reduce heat and battery use."),
+}
+
 internal data class BackendChoice(val backend: Backend, val sessions: Int = 0) {
     val label get() = if (sessions > 1) "${backend.label} · $sessions sessions" else backend.label
 }

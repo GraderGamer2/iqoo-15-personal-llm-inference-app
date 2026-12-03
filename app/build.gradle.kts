@@ -14,8 +14,8 @@ android {
         applicationId = "app.iqoo.llm"
         minSdk = 36                       // iQOO 15 ships Android 16
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.5.1"
+        versionCode = 9
+        versionName = "0.5.2"
         ndk { abiFilters += "arm64-v8a" }  // the phone's only ABI
     }
 

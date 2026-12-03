@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index 966219e..9756662 100644
+index 966219e..e4f70c2 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -316,6 +316,7 @@ struct ggml_hexagon_session {
@@ -46,23 +46,33 @@ index 966219e..9756662 100644
          }
      }
 
-@@ -3476,8 +3466,41 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
+@@ -3476,8 +3466,51 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
      return &dev_ctx->buffer_type;
  }
 
 +// These hooks are called on the app's inference thread. Model and context buffers must
 +// be freed before closing sessions after a power-control error.
-+static bool ggml_backend_hexagon_set_active_sessions(ggml_backend_reg_t reg, int count) {
++static bool ggml_backend_hexagon_set_session_power(ggml_backend_reg_t reg, int count, int profile) {
++    const int previous_mode = opt_power_mode;
++    if (count > 0) {
++        // Match NpuPowerProfile in the app. New sessions inherit the requested mode.
++        switch (profile) {
++            case 0: opt_power_mode = HTP_POWER_MODE_BURST; break;
++            case 1: opt_power_mode = HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE; break;
++            case 2: opt_power_mode = HTP_POWER_MODE_BALANCED; break;
++            default: return false;
++        }
++    }
 +    bool ok = true;
 +    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
 +        auto dev = ggml_backend_reg_dev_get(reg, i);
 +        auto * ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
 +        auto * session = ctx->sess.get();
 +        const int active = (int) i < count;
-+        if (!session || session->work_state == active) {
++        if (!session || (session->work_state == active && (!active || previous_mode == opt_power_mode))) {
 +            continue;
 +        }
-+        const int error = htp_iface_set_work_active(session->handle, active);
++        const int error = htp_iface_set_work_active(session->handle, active, opt_power_mode);
 +        session->work_state = error ? -1 : active;
 +        ok = (error == 0) && ok;
 +    }
@@ -79,8 +89,8 @@ index 966219e..9756662 100644
 +
  static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
-+    if (strcmp(name, "ggml_backend_hexagon_set_active_sessions") == 0) {
-+        return (void *) ggml_backend_hexagon_set_active_sessions;
++    if (strcmp(name, "ggml_backend_hexagon_set_session_power") == 0) {
++        return (void *) ggml_backend_hexagon_set_session_power;
 +    }
 +    if (strcmp(name, "ggml_backend_hexagon_release_sessions") == 0) {
 +        return (void *) ggml_backend_hexagon_release_sessions;
@@ -103,22 +113,22 @@ index b514f63..ca189cc 100644
  };
 
 diff --git a/ggml/src/ggml-hexagon/htp/htp_iface.idl b/ggml/src/ggml-hexagon/htp/htp_iface.idl
-index 6e3390b..a04447a 100644
+index 6e3390b..382f74f 100644
 --- a/ggml/src/ggml-hexagon/htp/htp_iface.idl
 +++ b/ggml/src/ggml-hexagon/htp/htp_iface.idl
 @@ -18,6 +18,7 @@ interface htp_iface : remote_handle64 {
      AEEResult profiler(in uint32 mode, in htp_iface_pmu_conf pmu);
      AEEResult etm(in uint32 enable);
      AEEResult hwinfo(rout uint32 n_threads, rout uint32 n_hvx, rout uint32 n_hmx, rout uint64 vtcm_size);
-+    AEEResult set_work_active(in uint32 active);
++    AEEResult set_work_active(in uint32 active, in uint32 power_mode);
  };
 
  #endif /* HTP_IDL */
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index a944d7c..57d5867 100644
+index a944d7c..2a03218 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
-@@ -439,6 +439,96 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
+@@ -439,6 +439,100 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
 
  #undef HTP_POWER_PROFILE_ENTRY
 
@@ -191,7 +201,7 @@ index a944d7c..57d5867 100644
 +    return error == 0 ? hmx_error : error;
 +}
 +
-+AEEResult htp_iface_set_work_active(remote_handle64 handle, uint32_t active) {
++AEEResult htp_iface_set_work_active(remote_handle64 handle, uint32_t active, uint32_t power_mode) {
 +    struct htp_handle * h = (struct htp_handle *) handle;
 +    if (!h || !h->ctx) {
 +        return AEE_EBADPARM;
@@ -204,6 +214,10 @@ index a944d7c..57d5867 100644
 +        }
 +        return htp_apply_power(ctx, false);
 +    }
++    if (power_mode >= HTP_POWER_MODE_COUNT) {
++        return AEE_EBADPARM;
++    }
++    ctx->power_mode = power_mode;
 +    const int err = htp_apply_power(ctx, true);
 +    if (err == 0) {
 +        atomic_store(&ctx->work_active, 1);
@@ -215,7 +229,7 @@ index a944d7c..57d5867 100644
  AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
      struct htp_handle * h = (struct htp_handle *) handle;
      if (!h) {
-@@ -569,6 +659,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+@@ -569,6 +663,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
      ctx->thread_prio = main_prio;
      ctx->max_vmem    = max_vmem;
      ctx->dsp_queue   = dsp_queue;
@@ -225,7 +239,7 @@ index a944d7c..57d5867 100644
 
      err = vtcm_alloc(ctx, vtcm_size);
      if (err != AEE_SUCCESS) {
-@@ -579,95 +672,11 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+@@ -579,95 +676,11 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
 
      HAP_setFARFRuntimeLoggingParams(0xffff, NULL, 0);
 
@@ -325,7 +339,7 @@ index a944d7c..57d5867 100644
 
      ctx->n_threads = n_threads;
      ctx->n_hvx     = n_hvx;
-@@ -742,6 +751,8 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+@@ -742,6 +755,8 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 
      if (ctx->main_thread) {
          atomic_store(&ctx->killed, true);
@@ -334,7 +348,7 @@ index a944d7c..57d5867 100644
          int status;
          (void) qurt_thread_join(ctx->main_thread, &status);
          ctx->main_thread = 0;
-@@ -778,17 +789,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+@@ -778,17 +793,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
          ctx->ddr_spad_size = 0;
      }
 
@@ -353,7 +367,7 @@ index a944d7c..57d5867 100644
 
      free(ctx);
      h->ctx = NULL;
-@@ -1466,9 +1467,13 @@ static void process_ops(struct htp_context * ctx) {
+@@ -1466,9 +1471,13 @@ static void process_ops(struct htp_context * ctx) {
 
      uint32_t poll_count = DSPQUEUE_POLL_COUNT;
 
@@ -368,7 +382,7 @@ index a944d7c..57d5867 100644
          struct htp_opbatch_req req;
          uint32_t r_size = sizeof(req);
 
-@@ -1502,6 +1507,11 @@ static void process_ops(struct htp_context * ctx) {
+@@ -1502,6 +1511,11 @@ static void process_ops(struct htp_context * ctx) {
      }
 
      vtcm_release(ctx);
@@ -380,7 +394,7 @@ index a944d7c..57d5867 100644
  }
 
  static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
-@@ -1519,6 +1529,10 @@ static void htp_main_thread(void * context) {
+@@ -1519,6 +1533,10 @@ static void htp_main_thread(void * context) {
      FARF(HIGH, "htp-main-thread: started");
 
      while (!atomic_load(&ctx->killed)) {

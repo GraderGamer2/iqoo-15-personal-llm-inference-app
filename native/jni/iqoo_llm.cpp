@@ -30,14 +30,18 @@
 
 namespace {
 
+using VisionContext = std::unique_ptr<mtmd_context, decltype(&mtmd_free)>;
+
 struct State {
     llama_model *            model = nullptr;
     llama_context *          ctx   = nullptr;
     const llama_vocab *      vocab = nullptr;
     llama_batch_ext *        batch = nullptr;
     common_chat_templates_ptr tmpls;
-    std::unique_ptr<mtmd_context, decltype(&mtmd_free)> vision{nullptr, mtmd_free};
+    VisionContext vision{nullptr, mtmd_free};
     std::string projectorPath;
+    int projectorThreads = 0;
+    bool visionOnGpu = false;
     std::vector<std::string> outputMarkers;
     std::string assistantPrefix;
     std::string thinkingStart;
@@ -49,7 +53,6 @@ struct State {
     int nBatch = 512;
     int nCtx   = 0;
     int ctxUsed = 0;
-    int accelerator = 0;
     int htpSessions = 0;
     int reusedTokens = 0;
 
@@ -66,7 +69,7 @@ State g;
 std::atomic<bool> g_stop{false};
 bool htpReady = false;
 ggml_backend_reg_t htpRegistry = nullptr;
-bool (*htpSetActiveSessions)(ggml_backend_reg_t, int) = nullptr;
+bool (*htpSetSessionPower)(ggml_backend_reg_t, int, int) = nullptr;
 void (*htpReleaseSessions)(ggml_backend_reg_t) = nullptr;
 
 void noLog(ggml_log_level, const char *, void *) {}
@@ -132,6 +135,8 @@ void unloadAll() {
     g.tmpls.reset();
     g.vision.reset();
     g.projectorPath.clear();
+    g.projectorThreads = 0;
+    g.visionOnGpu = false;
     g.outputMarkers.clear();
     g.assistantPrefix.clear();
     g.thinkingStart.clear();
@@ -145,7 +150,6 @@ void unloadAll() {
     g.cache.clear();
     g.nCtx = 0;
     g.ctxUsed = 0;
-    g.accelerator = 0;
     g.htpSessions = 0;
     g.reusedTokens = 0;
     g.promptTokens = g.promptTps = g.genTokens = g.genTps = 0;
@@ -157,9 +161,9 @@ class HexagonWork {
 public:
     bool resumed;
 
-    explicit HexagonWork(int sessions) :
+    HexagonWork(int sessions, int powerProfile) :
         active_(sessions > 0 && htpReady),
-        resumed(sessions == 0 || (active_ && htpSetActiveSessions(htpRegistry, sessions))) {}
+        resumed(sessions == 0 || (active_ && htpSetSessionPower(htpRegistry, sessions, powerProfile))) {}
 
     HexagonWork(const HexagonWork &) = delete;
     HexagonWork & operator=(const HexagonWork &) = delete;
@@ -169,7 +173,7 @@ public:
         active_ = false;
         try {
             if (g.ctx) llama_synchronize(g.ctx);
-            if (htpSetActiveSessions(htpRegistry, 0)) return true;
+            if (htpSetSessionPower(htpRegistry, 0, 0)) return true;
         } catch (const std::exception &) { }
         // A driver that cannot release its votes must not keep a live accelerator context.
         unloadAll();
@@ -180,6 +184,51 @@ public:
 
     ~HexagonWork() { idle(); }
 };
+
+VisionContext openProjector(const std::string & path, int threads, ggml_backend_dev_t device) {
+    VisionContext vision{nullptr, mtmd_free};
+    auto params = mtmd_context_params_default();
+    params.use_gpu = device != nullptr;
+    params.device = device;
+    params.n_threads = threads;
+    params.warmup = false;
+    try { vision.reset(mtmd_init_from_file(path.c_str(), g.model, params)); }
+    catch (const std::exception &) { }
+    if (vision && !mtmd_support_vision(vision.get())) vision.reset();
+    return vision;
+}
+
+bool encodeImage(const mtmd_input_chunk * chunk) {
+    if (mtmd_encode_chunk(g.vision.get(), chunk) == 0) return true;
+    if (g_stop.load() || !g.visionOnGpu) return false;
+
+    // Free the GPU projector before allocating its CPU fallback. Chunks own their inputs.
+    g.vision.reset();
+    g.visionOnGpu = false;
+    g.vision = openProjector(g.projectorPath, g.projectorThreads, nullptr);
+    return g.vision && !g_stop.load() && mtmd_encode_chunk(g.vision.get(), chunk) == 0;
+}
+
+int evalImagePrompt(const mtmd_input_chunks * chunks, llama_pos & position) {
+    position = 0;
+    const size_t count = mtmd_input_chunks_size(chunks);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_stop.load()) return -6;
+        const auto * chunk = mtmd_input_chunks_get(chunks, i);
+        int result;
+        if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            result = mtmd_helper_eval_chunk_single(g.vision.get(), g.ctx, chunk, position, 0, g.nBatch,
+                                                    i == count - 1, &position);
+        } else {
+            if (!encodeImage(chunk)) return g_stop.load() ? -6 : -10;
+            if (g_stop.load()) return -6;
+            result = mtmd_helper_decode_image_chunk(g.vision.get(), g.ctx, chunk, mtmd_get_output_embd(g.vision.get()),
+                                                     position, 0, g.nBatch, &position, nullptr, nullptr);
+        }
+        if (result != 0) return g_stop.load() ? -6 : -7;
+    }
+    return 0;
+}
 
 void clearContext() {
     if (g.ctx) llama_memory_clear(llama_get_memory(g.ctx), false);
@@ -328,11 +377,11 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeInit(JNIEnv * env, jobject, j
     htpRegistry = ggml_backend_load((dir + "/libggml-hexagon.so").c_str());
     dlclose(rpc);
     if (!htpRegistry || !findDevice(2)) return 3;
-    htpSetActiveSessions = reinterpret_cast<decltype(htpSetActiveSessions)>(
-        ggml_backend_reg_get_proc_address(htpRegistry, "ggml_backend_hexagon_set_active_sessions"));
+    htpSetSessionPower = reinterpret_cast<decltype(htpSetSessionPower)>(
+        ggml_backend_reg_get_proc_address(htpRegistry, "ggml_backend_hexagon_set_session_power"));
     htpReleaseSessions = reinterpret_cast<decltype(htpReleaseSessions)>(
         ggml_backend_reg_get_proc_address(htpRegistry, "ggml_backend_hexagon_release_sessions"));
-    if (!htpSetActiveSessions || !htpReleaseSessions) return 4;
+    if (!htpSetSessionPower || !htpReleaseSessions) return 4;
     htpReady = true;
     return 0;
 }
@@ -360,11 +409,11 @@ JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeDevices(JNIEnv * env, j
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
         JNIEnv * env, jobject, jbyteArray path, jint backend, jint nCtx, jint nThreads,
         jint nBatch, jboolean flashAttn, jint kvType, jboolean useMmap, jint sessions,
-        jboolean automaticContext) try {
+        jboolean automaticContext, jint powerProfile) try {
     unloadAll();
     const std::string p = toStr(env, path);
     const int wanted = backend == 2 ? std::clamp((int) sessions, 1, 3) : 0;
-    HexagonWork work(wanted);
+    HexagonWork work(wanted, powerProfile);
     if (!work.resumed) return htpReady ? -11 : -4;
 
     llama_model_params mp = llama_model_default_params();
@@ -439,7 +488,6 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
     g.harmony = hasTagToken("<|channel|>") && hasTagToken("<|return|>") && hasTagToken("<|message|>");
     g.nBatch = (int) llama_n_batch(g.ctx);
     g.nCtx   = (int) llama_n_ctx(g.ctx);
-    g.accelerator = backend;
     g.htpSessions = wanted;
     g.batch  = llama_batch_ext_init(g.ctx);
     if (!g.batch) { unloadAll(); return -2; }
@@ -526,28 +574,18 @@ JNIEXPORT jboolean JNICALL Java_app_iqoo_llm_Llm_nativeLoadProjector(
         JNIEnv * env, jobject, jbyteArray path, jint threads) try {
     if (!g.model) return JNI_FALSE;
     const auto file = toStr(env, path);
-    if (g.vision && g.projectorPath == file) return JNI_TRUE;
+    if (g.vision && g.projectorPath == file && g.projectorThreads == threads) return JNI_TRUE;
     g.vision.reset();
-    auto open = [&](ggml_backend_dev_t device) {
-        auto params = mtmd_context_params_default();
-        params.use_gpu = device != nullptr;
-        params.device = device;
-        params.n_threads = threads;
-        params.warmup = false;
-        return mtmd_init_from_file(file.c_str(), g.model, params);
-    };
-    if (g.accelerator == 1) {
-        try { g.vision.reset(open(findDevice(1))); } catch (const std::exception &) { }
-    }
-    if (!g.vision) g.vision.reset(open(nullptr));
-    if (!g.vision || !mtmd_support_vision(g.vision.get())) {
-        g.vision.reset();
-        return JNI_FALSE;
-    }
+    if (auto gpu = findDevice(1)) g.vision = openProjector(file, threads, gpu);
+    g.visionOnGpu = g.vision != nullptr;
+    if (!g.vision) g.vision = openProjector(file, threads, nullptr);
+    if (!g.vision) return JNI_FALSE;
     g.projectorPath = file;
+    g.projectorThreads = threads;
     return JNI_TRUE;
 } catch (const std::exception &) {
     g.vision.reset();
+    g.visionOnGpu = false;
     return JNI_FALSE;
 }
 
@@ -593,14 +631,14 @@ JNIEXPORT jbyteArray JNICALL Java_app_iqoo_llm_Llm_nativeGgufInfo(JNIEnv * env, 
 
 JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeStats(JNIEnv * env, jobject) {
     const jfloat values[] = { g.promptTokens, g.promptTps, g.genTokens, g.genTps, (jfloat) g.ctxUsed,
-                              (jfloat) g.reusedTokens };
-    return floats(env, values, 6);
+                              (jfloat) g.reusedTokens, g.visionOnGpu ? 1.0f : 0.0f };
+    return floats(env, values, 7);
 }
 
 // Replay fixed tokens, so prompt and decode timings use the same work on every backend.
-JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeBenchmark(JNIEnv * env, jobject) try {
+JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeBenchmark(JNIEnv * env, jobject, jint powerProfile) try {
     if (!g.ctx || !g.batch || g.nCtx < 128 || g_stop.load()) return nullptr;
-    HexagonWork work(g.htpSessions);
+    HexagonWork work(g.htpSessions, powerProfile);
     if (!work.resumed) return nullptr;
     struct Cleanup { ~Cleanup() { clearContext(); } } cleanup;
     clearContext();
@@ -641,10 +679,10 @@ JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeBenchmark(JNIEnv * env
 // prompt: full, already-templated conversation. The KV cache is reused for any shared prefix.
 // sink:   object with `boolean onToken(byte[] utf8, int length)`; return false to stop.
 // 0 = model stop, 1 = reply limit, 2 = context limit.
-// -1 not loaded, -5 prompt too long, -6 stopped, -7 decode failure, -8 callback failure.
+// -1 not loaded, -5 prompt too long, -6 stopped, -7 decode failure, -8 callback failure, -10 image failure.
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         JNIEnv * env, jobject, jbyteArray promptBytes, jint maxReply, jint maxReasoning, jobject sink,
-        jbyteArray pixels, jint width, jint height) try {
+        jbyteArray pixels, jint width, jint height, jint powerProfile) try {
     if (!g.ctx || !g.model || !g.batch) return -1;
     g.promptTokens = g.promptTps = g.genTokens = g.genTps = 0;
     g.reusedTokens = 0;
@@ -677,7 +715,7 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         nPrompt = (int) mtmd_helper_get_n_tokens(chunks.get());
     }
     if (nPrompt < 1 || nPrompt >= g.nCtx - 1) return -5;
-    HexagonWork work(g.htpSessions);
+    HexagonWork work(g.htpSessions, powerProfile);
     if (!work.resumed) return -7;
     const int capacity = g.nCtx - nPrompt - 1;
     auto limits = makeLimits(capacity, maxReply, maxReasoning);
@@ -685,7 +723,7 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
     // reuse the longest shared prefix with what is already in the KV cache
     size_t common = 0;
     while (!hasImage && common < g.cache.size() && common < toks.size() && g.cache[common] == toks[common]) common++;
-    if (common == toks.size()) common--;  // always re-decode the last prompt token to get logits
+    if (!hasImage && common == toks.size()) common--;  // always re-decode the last prompt token to get logits
     llama_memory_t mem = llama_get_memory(g.ctx);
     if (common == 0 || (common < g.cache.size() && !llama_memory_seq_rm(mem, 0, (llama_pos) common, -1))) {
         llama_memory_clear(mem, false);
@@ -698,9 +736,12 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
     // ---- prompt processing ----
     const int64_t t0 = nowUs();
     llama_pos nextPos = nPrompt;
-    if (hasImage && mtmd_helper_eval_chunks(g.vision.get(), g.ctx, chunks.get(), 0, 0, g.nBatch, true, &nextPos) != 0) {
-        llama_memory_clear(mem, false);
-        return g_stop.load() ? -6 : -7;
+    if (hasImage) {
+        const int result = evalImagePrompt(chunks.get(), nextPos);
+        if (result != 0) {
+            llama_memory_clear(mem, false);
+            return result;
+        }
     }
     for (size_t i = common; !hasImage && i < toks.size(); ) {
         const size_t end = std::min(toks.size(), i + (size_t) g.nBatch);

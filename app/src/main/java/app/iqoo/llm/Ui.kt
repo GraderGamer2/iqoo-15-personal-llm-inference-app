@@ -599,6 +599,12 @@ fun SettingsScreen(go: (Screen) -> Unit) {
                 Engine.persistSettings()
             }
             Hint("Auto estimates how many virtual sessions fit the model and context. The app can retry with fewer sessions.")
+            Text("NPU power profile", style = MaterialTheme.typography.labelLarge)
+            Choice(NpuPowerProfile.entries, s.npuPowerProfile, { it.label }, enabled = engineIdle) { profile ->
+                Engine.set { it.copy(npuPowerProfile = profile) }
+                Engine.persistSettings()
+            }
+            Hint("${s.npuPowerProfile.description} Applies to the next Hexagon request.")
             BackendBenchmark()
             SliderRow("CPU threads", s.threads.toFloat(), 1f..8f, 6, "${s.threads}", { Engine.set { st -> st.copy(threads = it.toInt()) } })
             Toggle("Automatic context length", s.contextLength == 0) { auto ->
@@ -619,7 +625,7 @@ fun SettingsScreen(go: (Screen) -> Unit) {
             Toggle("8-bit KV cache (saves memory)", s.q8Kv) { Engine.set { st -> st.copy(q8Kv = it) }; Engine.persistSettings() }
             if (s.q8Kv) Hint("This cache format requires flash attention. The selected model and backend must support it.")
             Toggle("Memory-map model file", s.mmap) { Engine.set { st -> st.copy(mmap = it) }; Engine.persistSettings() }
-            Hint("Engine changes apply the next time a model is loaded.")
+            Hint("Session count, context, and other model-loading options apply when you load or reload a model.")
             if (Engine.hasModel) {
                 val file = File(s.lastModel)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

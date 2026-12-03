@@ -40,6 +40,7 @@ object Engine {
     private data class PerformanceKey(
         val parts: List<Triple<String, Long, Long>>, val context: Int, val threads: Int, val batch: Int,
         val flash: Boolean, val q8: Boolean, val mmap: Boolean, val sessions: Int,
+        val npuPowerProfile: NpuPowerProfile,
     )
 
     private data class LoadedModel(
@@ -167,7 +168,8 @@ object Engine {
                 options.maxTokens, if (options.thinking) options.reasoningTokens else 0)
         } else options.contextLength
         val key = PerformanceKey(parts.sortedBy { it.name }.map { Triple(it.absolutePath, it.length(), it.lastModified()) },
-            requested, options.threads, options.batch, options.flashAttn, options.q8Kv, options.mmap, options.npuSessions)
+            requested, options.threads, options.batch, options.flashAttn, options.q8Kv, options.mmap, options.npuSessions,
+            options.npuPowerProfile)
         val sessions = options.npuSessions.takeIf { it > 0 }
             ?: automaticNpuSessions(modelBytes, requested, kvBytesPerToken(info, options.q8Kv))
         val measured = preference?.takeIf { it.first == key }?.second
@@ -296,7 +298,7 @@ object Engine {
                 }
                 return@execute
             }
-            val options = previous.options
+            val options = previous.options.copy(npuPowerProfile = requestedOptions.npuPowerProfile)
             var measured: BackendChoice? = null
             var failed = false
             try {
@@ -311,7 +313,9 @@ object Engine {
                     status = benchmarkMessage
                     val code = Llm.load(file.absolutePath, choice, previous.context, options, automaticContext = false)
                     if (code != 0 && choice.backend == Backend.NPU) hexagonStopped()
-                    val sample = if (code == 0 && Llm.contextSize() == previous.context && !cancelled) Llm.benchmark() else null
+                    val sample = if (code == 0 && Llm.contextSize() == previous.context && !cancelled) {
+                        Llm.benchmark(options.npuPowerProfile)
+                    } else null
                     val interrupted = code == 0 && choice.backend == Backend.NPU && Llm.contextSize() == 0
                     if (interrupted) hexagonStopped()
                     val timing = sample.takeUnless { interrupted }
@@ -323,7 +327,7 @@ object Engine {
                 if (!cancelled && !backgrounded) {
                     measured = benchmarkRows.mapNotNull { row -> row.timing?.let { row.choice to it.seconds } }
                         .minByOrNull { it.second }?.first
-                    if (measured != null) preference = previous.key to measured
+                    if (measured != null) preference = previous.key.copy(npuPowerProfile = options.npuPowerProfile) to measured
                 }
             } catch (_: Exception) {
                 failed = true
@@ -534,7 +538,7 @@ object Engine {
                             lastThinking = output.thinking
                         }
                     }
-                    var rc = Llm.generate(prompt.value.text, s.maxTokens, reasonLimit, stream, pixels)
+                    var rc = Llm.generate(prompt.value.text, s.maxTokens, reasonLimit, stream, s.npuPowerProfile, pixels)
                     stream.flush()
                     output.finish()
                     reply = displayed(extra)
@@ -563,9 +567,12 @@ object Engine {
                             else -> reply
                         }
                         val st = Llm.stats()
-                        statsLine = String.format(Locale.US, "%.1f tok/s · %d tokens · %s",
-                            st.generatedTps, st.generatedTokens, current.choice.label) +
-                            if (st.reusedTokens > 0) " · ${st.reusedTokens} reused" else ""
+                        statsLine = buildString {
+                            append(String.format(Locale.US, "%.1f tok/s · %d tokens · %s",
+                                st.generatedTps, st.generatedTokens, current.choice.label))
+                            if (st.reusedTokens > 0) append(" · ${st.reusedTokens} reused")
+                            if (pixels != null) append(if (st.visionOnGpu) " · Vision Adreno" else " · Vision CPU")
+                        }
                         break
                     }
                     if (cancelled) break
@@ -579,7 +586,8 @@ object Engine {
                     failures.add("${current.choice.label}: decoding failed")
                     phase = "Switching backend and retrying…"
                     messages[messages.lastIndex] = Msg("assistant", "", reasoning = previousReasoning)
-                    val next = loadBackends(current.file, current.options, remaining, failures)
+                    val options = current.options.copy(npuPowerProfile = s.npuPowerProfile)
+                    val next = loadBackends(current.file, options, remaining, failures)
                     if (next == null) {
                         if (!cancelled) reply = reply.withStatus("The available backends could not finish this reply.")
                         break

@@ -112,7 +112,7 @@ object Extract {
         val doc = PDDocument.load(f, buffers)
         try {
             val t = PDFTextStripper().getText(doc).trim()
-            if (t.isEmpty()) error("No text found. This looks like a scanned PDF, and OCR is not available yet.")
+            if (t.isEmpty()) error("This PDF has no selectable text. Attach a page image to chat with a vision model.")
             return t
         } finally { doc.close() }
     }

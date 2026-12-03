@@ -25,6 +25,7 @@ data class Stats(
     val promptTokens: Int, val promptTps: Float,
     val generatedTokens: Int, val generatedTps: Float,
     val contextUsed: Int, val reusedTokens: Int,
+    val visionOnGpu: Boolean,
 )
 
 internal const val REPLY_LIMIT = 1
@@ -39,7 +40,7 @@ object Llm {
     private external fun nativeDevices(): ByteArray
     private external fun nativeLoad(path: ByteArray, backend: Int, nCtx: Int, nThreads: Int, nBatch: Int,
                                     flashAttn: Boolean, kvType: Int, useMmap: Boolean, sessions: Int,
-                                    automaticContext: Boolean): Int
+                                    automaticContext: Boolean, npuPowerProfile: Int): Int
     private external fun nativeUnload()
     private external fun nativeStop(stop: Boolean)
     private external fun nativeContextSize(): Int
@@ -50,10 +51,10 @@ object Llm {
     private external fun nativeCountTokens(text: ByteArray): Int
     private external fun nativeGgufInfo(path: ByteArray): ByteArray?
     private external fun nativeStats(): FloatArray
-    private external fun nativeBenchmark(): FloatArray?
+    private external fun nativeBenchmark(npuPowerProfile: Int): FloatArray?
     private external fun nativeLoadProjector(path: ByteArray, threads: Int): Boolean
     private external fun nativeGenerate(prompt: ByteArray, maxReply: Int, maxReasoning: Int, sink: TokenSink,
-                                        pixels: ByteArray?, width: Int, height: Int): Int
+                                        pixels: ByteArray?, width: Int, height: Int, npuPowerProfile: Int): Int
 
     // ---- API ----
     /** Call once at startup with context.applicationInfo.nativeLibraryDir. */
@@ -69,7 +70,8 @@ object Llm {
     /** 0 = ok; -1 model failed to load; -2 context failed; -3 no GPU device; -4 no NPU device. */
     internal fun load(path: String, choice: BackendChoice, nCtx: Int, options: Settings, automaticContext: Boolean): Int =
         nativeLoad(path.toByteArray(), choice.backend.id, nCtx, options.threads, minOf(options.batch, nCtx),
-            options.flashAttn, if (options.q8Kv) 1 else 0, options.mmap, choice.sessions, automaticContext)
+            options.flashAttn, if (options.q8Kv) 1 else 0, options.mmap, choice.sessions, automaticContext,
+            options.npuPowerProfile.id)
 
     fun unload() = nativeUnload()
     fun stop() = nativeStop(true)
@@ -100,13 +102,17 @@ object Llm {
             l[4].toIntOrNull() ?: 0)
     }
 
-    fun stats(): Stats = nativeStats().let { Stats(it[0].toInt(), it[1], it[2].toInt(), it[3], it[4].toInt(), it[5].toInt()) }
-    internal fun benchmark(): BenchmarkTiming? = nativeBenchmark()?.let {
+    fun stats(): Stats = nativeStats().let {
+        Stats(it[0].toInt(), it[1], it[2].toInt(), it[3], it[4].toInt(), it[5].toInt(), it[6] != 0f)
+    }
+    internal fun benchmark(profile: NpuPowerProfile): BenchmarkTiming? = nativeBenchmark(profile.id)?.let {
         BenchmarkTiming(it[0].toInt(), it[1], it[2].toInt(), it[3])
     }
     fun loadProjector(path: String, threads: Int) = nativeLoadProjector(path.toByteArray(), threads)
 
     /** Shares KV for matching prefixes. Returns the stop reason, or a negative error. */
-    internal fun generate(prompt: String, maxReply: Int, maxReasoning: Int, sink: TokenSink, image: ChatImage? = null): Int =
-        nativeGenerate(prompt.toByteArray(), maxReply, maxReasoning, sink, image?.rgb, image?.width ?: 0, image?.height ?: 0)
+    internal fun generate(prompt: String, maxReply: Int, maxReasoning: Int, sink: TokenSink, profile: NpuPowerProfile,
+                          image: ChatImage? = null): Int =
+        nativeGenerate(prompt.toByteArray(), maxReply, maxReasoning, sink,
+            image?.rgb, image?.width ?: 0, image?.height ?: 0, profile.id)
 }
