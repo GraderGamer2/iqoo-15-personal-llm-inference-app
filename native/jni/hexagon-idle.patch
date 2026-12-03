@@ -1,0 +1,393 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 966219e..9756662 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -316,6 +316,7 @@ struct ggml_hexagon_session {
+     bool             valid_handle;
+     bool             valid_queue;
+     bool             valid_iface;
++    int              work_state = 1;
+
+     ggml_hexagon_opbatch* op_batch;
+     ggml_hexagon_opqueue* op_queue;
+@@ -2406,17 +2407,6 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+         GGML_ASSERT(this->n_hvx > 0 && this->vtcm_size >= 2 * HTP_VTCM_GUARD_SIZE);
+     }
+
+-    // Enable FastRPC QoS mode
+-    {
+-        struct remote_rpc_control_latency l;
+-        l.enable = 1;
+-
+-        int err = remote_handle64_control(this->handle, DSPRPC_CONTROL_LATENCY, (void *) &l, sizeof(l));
+-        if (err != 0) {
+-            GGML_LOG_WARN("ggml-hex: failed to enable fastrpc QOS mode: 0x%08x\n", (unsigned) err);
+-        }
+-    }
+-
+     GGML_LOG_INFO("ggml-hex: %s new session : session-id %d domain-id %d uri %s handle 0x%lx\n", this->c_name(),
+                   this->session_id, this->domain_id, session_uri.c_str(), (unsigned long) this->handle);
+
+@@ -2507,7 +2497,7 @@ void ggml_hexagon_session::release() noexcept(true) {
+         // Stop dspqueue/opbatch processing
+         err = htp_iface_stop(this->handle);
+         if (err != 0) {
+-            GGML_ABORT("ggml-hex: htp_iface_stop failed: 0x%08x\n", (unsigned) err);
++            GGML_LOG_WARN("ggml-hex: htp_iface_stop failed: 0x%08x\n", (unsigned) err);
+         }
+     }
+
+@@ -2551,7 +2541,7 @@ void ggml_hexagon_session::release() noexcept(true) {
+     if (this->valid_queue) {
+         err = dspqueue_close(queue);
+         if (err != 0) {
+-            GGML_ABORT("ggml-hex: dspqueue_close failed: 0x%08x\n", (unsigned) err);
++            GGML_LOG_WARN("ggml-hex: dspqueue_close failed: 0x%08x\n", (unsigned) err);
+         }
+     }
+
+@@ -3476,8 +3466,41 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
+     return &dev_ctx->buffer_type;
+ }
+
++// These hooks are called on the app's inference thread. Model and context buffers must
++// be freed before closing sessions after a power-control error.
++static bool ggml_backend_hexagon_set_active_sessions(ggml_backend_reg_t reg, int count) {
++    bool ok = true;
++    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
++        auto dev = ggml_backend_reg_dev_get(reg, i);
++        auto * ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
++        auto * session = ctx->sess.get();
++        const int active = (int) i < count;
++        if (!session || session->work_state == active) {
++            continue;
++        }
++        const int error = htp_iface_set_work_active(session->handle, active);
++        session->work_state = error ? -1 : active;
++        ok = (error == 0) && ok;
++    }
++    return ok;
++}
++
++static void ggml_backend_hexagon_release_sessions(ggml_backend_reg_t reg) {
++    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
++        auto dev = ggml_backend_reg_dev_get(reg, i);
++        auto * ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
++        ctx->sess.reset();
++    }
++}
++
+ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++    if (strcmp(name, "ggml_backend_hexagon_set_active_sessions") == 0) {
++        return (void *) ggml_backend_hexagon_set_active_sessions;
++    }
++    if (strcmp(name, "ggml_backend_hexagon_release_sessions") == 0) {
++        return (void *) ggml_backend_hexagon_release_sessions;
++    }
+     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
+         return (void *) ggml_backend_hexagon_split_buffer_type;
+     }
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index b514f63..ca189cc 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -107,6 +107,9 @@ struct htp_context {
+     qurt_thread_t          main_thread;
+     void *                 main_stack;
+     atomic_bool            killed;
++    atomic_uint            work_active;
++    atomic_uint            processing;
++    uint32_t               power_mode;
+     size_t                 footprint;
+ };
+
+diff --git a/ggml/src/ggml-hexagon/htp/htp_iface.idl b/ggml/src/ggml-hexagon/htp/htp_iface.idl
+index 6e3390b..a04447a 100644
+--- a/ggml/src/ggml-hexagon/htp/htp_iface.idl
++++ b/ggml/src/ggml-hexagon/htp/htp_iface.idl
+@@ -18,6 +18,7 @@ interface htp_iface : remote_handle64 {
+     AEEResult profiler(in uint32 mode, in htp_iface_pmu_conf pmu);
+     AEEResult etm(in uint32 enable);
+     AEEResult hwinfo(rout uint32 n_threads, rout uint32 n_hvx, rout uint32 n_hmx, rout uint64 vtcm_size);
++    AEEResult set_work_active(in uint32 active);
+ };
+
+ #endif /* HTP_IDL */
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index a944d7c..57d5867 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -439,6 +439,96 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
+
+ #undef HTP_POWER_PROFILE_ENTRY
+
++// Work is drained by the host before it requests idle. Keep the queue and its mappings,
++// but withdraw the performance votes and let the dispatcher block until the next request.
++static int htp_apply_power(struct htp_context * ctx, bool active) {
++    HAP_power_request_t request;
++    if (active) {
++        memset(&request, 0, sizeof(request));
++        request.type    = HAP_power_set_apptype;
++        request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
++        const int result = HAP_power_set((void *) ctx, &request);
++        if (result != 0) {
++            return result;
++        }
++    } else {
++        const int result = HAP_power_destroy((void *) ctx);
++        if (result == 0 || result == AEE_ENOSUCHCLIENT) {
++            return 0;
++        }
++        // Firmware without the destroy API can still clear each vote explicitly.
++    }
++
++    const struct htp_power_profile * pwr = &htp_power_profiles[ctx->power_mode];
++    const uint32_t no_corner = HAP_DCVS_VCORNER_DISABLE;
++    memset(&request, 0, sizeof(request));
++    request.type                             = HAP_power_set_DCVS_v3;
++    request.dcvs_v3.set_dcvs_enable          = TRUE;
++    request.dcvs_v3.dcvs_enable              = active ? pwr->dcvs_enable : TRUE;
++    request.dcvs_v3.set_bus_params           = TRUE;
++    request.dcvs_v3.bus_params.min_corner    = active ? pwr->bus_min_corner : no_corner;
++    request.dcvs_v3.bus_params.max_corner    = active ? pwr->bus_max_corner : no_corner;
++    request.dcvs_v3.bus_params.target_corner = active ? pwr->bus_target_corner : no_corner;
++    request.dcvs_v3.set_core_params          = TRUE;
++    request.dcvs_v3.core_params.min_corner   = active ? pwr->core_min_corner : no_corner;
++    request.dcvs_v3.core_params.max_corner   = active ? pwr->core_max_corner : no_corner;
++    request.dcvs_v3.core_params.target_corner = active ? pwr->core_target_corner : no_corner;
++    request.dcvs_v3.set_sleep_disable        = TRUE;
++    request.dcvs_v3.sleep_disable            = active ? pwr->sleep_disable : HAP_DCVS_LPM_ENABLE_ALL;
++#if (__HEXAGON_ARCH__ >= 79)
++    HAP_set_dcvs_v3_protected_bus_corners(&request, active ? 1 : 0);
++    HAP_set_ddr_perf_mode(&request, active && ctx->power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE ? 1 : 0);
++#endif
++    int error = HAP_power_set((void *) ctx, &request);
++
++    memset(&request, 0, sizeof(request));
++    request.type         = HAP_power_set_HVX;
++    request.hvx.power_up = active;
++    const int hvx_error = HAP_power_set((void *) ctx, &request);
++
++    memset(&request, 0, sizeof(request));
++#if __HVX_ARCH__ >= 75
++    request.type                 = HAP_power_set_HMX_v2;
++    request.hmx_v2.set_power     = TRUE;
++    request.hmx_v2.power_up      = active;
++    request.hmx_v2.set_clock     = active;
++    request.hmx_v2.target_corner = pwr->hmx_target_corner;
++    request.hmx_v2.min_corner    = pwr->hmx_min_corner;
++    request.hmx_v2.max_corner    = pwr->hmx_max_corner;
++    request.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
++#else
++    request.type         = HAP_power_set_HMX;
++    request.hmx.power_up = active;
++#endif
++    const int hmx_error = HAP_power_set((void *) ctx, &request);
++
++    if (error == 0) {
++        error = hvx_error;
++    }
++    return error == 0 ? hmx_error : error;
++}
++
++AEEResult htp_iface_set_work_active(remote_handle64 handle, uint32_t active) {
++    struct htp_handle * h = (struct htp_handle *) handle;
++    if (!h || !h->ctx) {
++        return AEE_EBADPARM;
++    }
++    struct htp_context * ctx = h->ctx;
++    if (!active) {
++        atomic_store(&ctx->work_active, 0);
++        while (atomic_load(&ctx->processing)) {
++            qurt_futex_wait(&ctx->processing, 1);
++        }
++        return htp_apply_power(ctx, false);
++    }
++    const int err = htp_apply_power(ctx, true);
++    if (err == 0) {
++        atomic_store(&ctx->work_active, 1);
++        qurt_futex_wake(&ctx->work_active, 1);
++    }
++    return err;
++}
++
+ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
+     struct htp_handle * h = (struct htp_handle *) handle;
+     if (!h) {
+@@ -569,6 +659,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+     ctx->thread_prio = main_prio;
+     ctx->max_vmem    = max_vmem;
+     ctx->dsp_queue   = dsp_queue;
++    ctx->power_mode  = power_mode;
++    atomic_store(&ctx->work_active, 1);
++    atomic_store(&ctx->processing, 0);
+
+     err = vtcm_alloc(ctx, vtcm_size);
+     if (err != AEE_SUCCESS) {
+@@ -579,95 +672,11 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+
+     HAP_setFARFRuntimeLoggingParams(0xffff, NULL, 0);
+
+-    // Set client class
+-    {
+-        HAP_power_request_t request;
+-        memset(&request, 0, sizeof(HAP_power_request_t));
+-        request.type    = HAP_power_set_apptype;
+-        request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+-
+-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+-            htp_iface_stop(handle);
+-            return err;
+-        }
+-    }
+-
+-    // DCVS setup
+-    {
+-        HAP_power_request_t request;
+-        memset(&request, 0, sizeof(request));
+-
+-        request.type                              = HAP_power_set_DCVS_v3;
+-        request.dcvs_v3.set_dcvs_enable           = TRUE;
+-        request.dcvs_v3.dcvs_enable               = pwr->dcvs_enable;
+-        request.dcvs_v3.set_bus_params            = TRUE;
+-        request.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
+-        request.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
+-        request.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
+-        request.dcvs_v3.set_core_params           = TRUE;
+-        request.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
+-        request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
+-        request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
+-        request.dcvs_v3.set_sleep_disable         = TRUE;
+-        request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
+-
+-#if (__HEXAGON_ARCH__ >= 79)
+-        HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+-        if (power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE) {
+-            HAP_set_ddr_perf_mode(&request, 1);
+-        }
+-#endif
+-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+-            htp_iface_stop(handle);
+-            return err;
+-        }
+-
+-        memset(&request, 0, sizeof(request));
+-        request.type         = HAP_power_set_HVX;
+-        request.hvx.power_up = TRUE;
+-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+-            htp_iface_stop(handle);
+-            return err;
+-        }
+-    }
+-
+-#if __HVX_ARCH__ >= 75
+-    {
+-        // Power on HMX and set HMX clock
+-        HAP_power_request_t request;
+-        memset(&request, 0, sizeof(HAP_power_request_t));
+-        request.type = HAP_power_set_HMX_v2;
+-        request.hmx_v2.set_power     = TRUE;
+-        request.hmx_v2.power_up      = TRUE;
+-        request.hmx_v2.set_clock     = TRUE;
+-        request.hmx_v2.target_corner = pwr->hmx_target_corner;
+-        request.hmx_v2.min_corner    = pwr->hmx_min_corner;
+-        request.hmx_v2.max_corner    = pwr->hmx_max_corner;
+-        request.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
+-        FARF(ALWAYS, "Setting HMX clock\n");
+-        err = HAP_power_set((void *) ctx, &request);
+-        if (err != AEE_SUCCESS) {
+-            FARF(ERROR, "ggml-hex: error setting HMX clock.");
+-            htp_iface_stop(handle);
+-            return err;
+-        }
+-    }
+-#else
+-    {
+-        // Power on HMX
+-        HAP_power_request_t request;
+-        memset(&request, 0, sizeof(HAP_power_request_t));
+-        request.type         = HAP_power_set_HMX;
+-        request.hmx.power_up = TRUE;
+-        FARF(ALWAYS, "Powering HMX on\n");
+-        err = HAP_power_set((void *) ctx, &request);
+-        if (err != AEE_SUCCESS) {
+-            FARF(ERROR, "ggml-hex: error powering on HMX.");
+-            htp_iface_stop(handle);
+-            return err;
+-        }
++    err = htp_apply_power(ctx, true);
++    if (err != AEE_SUCCESS) {
++        htp_iface_stop(handle);
++        return err;
+     }
+-#endif
+
+     ctx->n_threads = n_threads;
+     ctx->n_hvx     = n_hvx;
+@@ -742,6 +751,8 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+
+     if (ctx->main_thread) {
+         atomic_store(&ctx->killed, true);
++        atomic_store(&ctx->work_active, 1);
++        qurt_futex_wake(&ctx->work_active, 1);
+         int status;
+         (void) qurt_thread_join(ctx->main_thread, &status);
+         ctx->main_thread = 0;
+@@ -778,17 +789,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+         ctx->ddr_spad_size = 0;
+     }
+
+-#if (__HEXAGON_ARCH__ >= 79)
+-    {
+-        HAP_power_request_t request;
+-        memset(&request, 0, sizeof(request));
+-        request.type                    = HAP_power_set_DCVS_v3;
+-        request.dcvs_v3.set_dcvs_enable = TRUE;
+-        request.dcvs_v3.dcvs_enable     = TRUE;
+-        HAP_set_ddr_perf_mode(&request, 0);
+-        HAP_power_set((void *) ctx, &request);
+-    }
+-#endif
++    htp_apply_power(ctx, false);
+
+     free(ctx);
+     h->ctx = NULL;
+@@ -1466,9 +1467,13 @@ static void process_ops(struct htp_context * ctx) {
+
+     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
+
++    atomic_store(&ctx->processing, 1);
++    if (!atomic_load(&ctx->work_active)) {
++        goto done;
++    }
+     vtcm_acquire(ctx);
+
+-    while (!atomic_load(&ctx->vtcm_needs_release) && !atomic_load(&ctx->killed)) {
++    while (atomic_load(&ctx->work_active) && !atomic_load(&ctx->vtcm_needs_release) && !atomic_load(&ctx->killed)) {
+         struct htp_opbatch_req req;
+         uint32_t r_size = sizeof(req);
+
+@@ -1502,6 +1507,11 @@ static void process_ops(struct htp_context * ctx) {
+     }
+
+     vtcm_release(ctx);
++done:
++    atomic_store(&ctx->processing, 0);
++    if (!atomic_load(&ctx->work_active)) {
++        qurt_futex_wake(&ctx->processing, 1);
++    }
+ }
+
+ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
+@@ -1519,6 +1529,10 @@ static void htp_main_thread(void * context) {
+     FARF(HIGH, "htp-main-thread: started");
+
+     while (!atomic_load(&ctx->killed)) {
++        if (!atomic_load(&ctx->work_active)) {
++            qurt_futex_wait(&ctx->work_active, 0);
++            continue;
++        }
+         uint32_t flags = 0;
+         uint32_t num_buffers = 0;
+         uint32_t message_length = 0;

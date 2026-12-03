@@ -18,8 +18,8 @@ class MainActivity : ComponentActivity() {
         Engine.appVisible()
     }
 
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        Engine.trimMemory(level)
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) Engine.appHidden()
     }
 }

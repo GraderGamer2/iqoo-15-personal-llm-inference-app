@@ -1,7 +1,6 @@
 package app.iqoo.llm
 
 import android.app.ActivityManager
-import android.content.ComponentCallbacks2
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
@@ -35,7 +34,7 @@ object Engine {
     private val pageLink = Regex("""https://[^\s<>"']+""")
     @Volatile private var cancelled = false
     private var loaded: LoadedModel? = null
-    private var trimPending = false
+    @Volatile private var backgrounded = false
     private var preference: Pair<PerformanceKey, BackendChoice>? = null
 
     private data class PerformanceKey(
@@ -64,6 +63,8 @@ object Engine {
     var initialized by mutableStateOf(false)
     var nativeError by mutableStateOf<String?>(null)
     var chatId by mutableStateOf(newId())
+    var chatsVersion by mutableIntStateOf(0)
+        private set
     var totalRamGb by mutableStateOf(0.0)
     var docsStatus by mutableStateOf("")
     var docsVersion by mutableIntStateOf(0)
@@ -77,6 +78,8 @@ object Engine {
     val messages = mutableStateListOf<Msg>()
 
     val ready: Boolean get() = activeBackend != null && !loading
+    val hasModel: Boolean get() = settings.lastModel.isNotBlank()
+    val canSend: Boolean get() = initialized && hasModel && !loading && !generating
     val projector: File? get() = settings.projectors[File(settings.lastModel).name]?.let(::File)?.takeIf { it.isFile }
 
     private fun newId() = UUID.randomUUID().toString()
@@ -94,11 +97,11 @@ object Engine {
             try {
                 npuStatus = when (Llm.init(libDir)) {
                     -1 -> error("The APK could not initialize the CPU backend.")
-                    0 -> "Hexagon v81 available."
+                    0 -> "Hexagon v81 registered. Sessions open on demand."
                     1 -> "The APK is missing the Hexagon v81 kernel."
                     2 -> "OriginOS does not expose the FastRPC driver (libcdsprpc.so) to this app."
                     3 -> "FastRPC is accessible, but the Hexagon backend could not register a device."
-                    else -> "FastRPC is accessible, but the Hexagon v81 session could not open."
+                    else -> "The Hexagon backend is missing idle power control."
                 }
                 devices = Llm.devices()
             } catch (t: Throwable) {
@@ -106,10 +109,11 @@ object Engine {
                 npuStatus = "Hardware check failed."
                 return@execute
             }
+            val lastExists = hasModel && File(settings.lastModel).isFile
             main.post {
+                if (!lastExists && hasModel) set { it.copy(lastModel = "") }
+                status = if (lastExists) "Model sleeping" else "No model loaded"
                 initialized = true
-                val last = File(settings.lastModel)
-                if (last.isFile) loadModel(last)
             }
         }
     }
@@ -142,7 +146,7 @@ object Engine {
                     persistSettings()
                 }
                 loading = false
-                trimIfIdle()
+                suspendIfBackgrounded()
             }
         }
     }
@@ -177,6 +181,7 @@ object Engine {
             }
             status = "Loading ${file.name} on ${choice.label}…"
             val code = Llm.load(file.absolutePath, choice, requested.coerceAtLeast(128), options, options.contextLength == 0)
+            if (code != 0 && choice.backend == Backend.NPU) hexagonStopped()
             if (cancelled) {
                 clearLoadedModel()
                 break
@@ -188,6 +193,7 @@ object Engine {
                 activeBackendLabel = choice.label
                 activeContext = fresh.context
                 modelName = info?.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
+                if (choice.backend == Backend.NPU) npuStatus = "Hexagon v81 ready. Pauses between requests."
                 backendReport = failures.joinToString(" · ")
                 status = if (failures.isEmpty()) "Ready" else "Using ${choice.label} after fallback"
                 return fresh
@@ -204,7 +210,15 @@ object Engine {
         -2 -> "could not allocate a compatible context"
         -9 -> "could not place compatible weights on each device"
         -11 -> "driver could not open the requested Hexagon sessions"
+        -12 -> "driver could not idle the Hexagon sessions"
         else -> "unavailable"
+    }
+
+    private fun hexagonStopped() {
+        if (Llm.devices().none { it.backend == Backend.NPU }) {
+            devices = devices.filterNot { it.backend == Backend.NPU }
+            npuStatus = "Hexagon was closed after the driver rejected idle power control."
+        }
     }
 
     private fun clearLoadedModel() {
@@ -224,43 +238,47 @@ object Engine {
     }
 
     fun unload() {
-        if (!ready || generating) return
-        loading = true
-        status = "Unloading model…"
+        if (!hasModel || loading || generating) return
+        val wasReady = ready
         set { it.copy(lastModel = "") }
         persistSettings()
+        if (!wasReady) {
+            status = "No model loaded"
+            return
+        }
+        status = "Unloading model…"
         releaseModel("No model loaded")
     }
 
-    private fun releaseModel(message: String) {
+    private fun releaseModel(message: String, keepStats: Boolean = false) {
         loading = true
         worker.execute {
             clearLoadedModel()
             main.post {
                 status = message
                 backendReport = ""
-                statsLine = ""
+                if (!keepStats) statsLine = ""
                 loading = false
             }
         }
     }
 
-    fun appVisible() { trimPending = false }
+    fun appVisible() { backgrounded = false }
 
-    fun trimMemory(level: Int) {
-        if (!started || level < ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) return
-        trimPending = trimPending || level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND || memory().lowMemory
-        trimIfIdle()
+    fun appHidden() {
+        backgrounded = true
+        suspendIfBackgrounded()
     }
 
-    private fun trimIfIdle() {
-        if (!trimPending || !ready || generating || benchmarking) return
-        trimPending = false
-        releaseModel("Model unloaded to free memory")
+    private fun suspendIfBackgrounded() {
+        if (!backgrounded || !ready || generating || benchmarking) return
+        releaseModel("Model sleeping", keepStats = true)
     }
 
     internal fun benchmarkModel() {
-        if (!ready || generating || benchmarking) return
+        if (!canSend || benchmarking) return
+        val file = File(settings.lastModel)
+        val requestedOptions = settings
         loading = true
         benchmarking = true
         benchmarkRows = emptyList()
@@ -268,8 +286,16 @@ object Engine {
         cancelled = false
         Llm.clearStop()
         worker.execute {
-            val previous = checkNotNull(loaded)
-            val file = previous.file
+            val previous = loaded ?: runCatching { loadBackends(file, requestedOptions) }.getOrNull()
+            if (previous == null) {
+                benchmarkMessage = if (cancelled) "Benchmark stopped." else "Could not load ${file.name} to benchmark."
+                main.post {
+                    benchmarking = false
+                    loading = false
+                    suspendIfBackgrounded()
+                }
+                return@execute
+            }
             val options = previous.options
             var measured: BackendChoice? = null
             var failed = false
@@ -279,17 +305,22 @@ object Engine {
                     kvBytesPerToken(Llm.ggufInfo(file.absolutePath), options.q8Kv))
                 clearLoadedModel()
                 for (choice in backendChoices(Backend.AUTO, sessions).filter { c -> devices.any { it.backend == c.backend } }) {
-                    if (cancelled) break
+                    if (cancelled || backgrounded) break
+                    if (devices.none { it.backend == choice.backend }) continue
                     benchmarkMessage = "Measuring ${choice.label}…"
                     status = benchmarkMessage
                     val code = Llm.load(file.absolutePath, choice, previous.context, options, automaticContext = false)
-                    val timing = if (code == 0 && Llm.contextSize() == previous.context && !cancelled) Llm.benchmark() else null
+                    if (code != 0 && choice.backend == Backend.NPU) hexagonStopped()
+                    val sample = if (code == 0 && Llm.contextSize() == previous.context && !cancelled) Llm.benchmark() else null
+                    val interrupted = code == 0 && choice.backend == Backend.NPU && Llm.contextSize() == 0
+                    if (interrupted) hexagonStopped()
+                    val timing = sample.takeUnless { interrupted }
                     if (!cancelled) {
                         val unavailable = if (code != 0) loadProblem(code) else "could not complete the same workload"
                         benchmarkRows = benchmarkRows + BenchmarkRow(choice, timing, unavailable)
                     }
                 }
-                if (!cancelled) {
+                if (!cancelled && !backgrounded) {
                     measured = benchmarkRows.mapNotNull { row -> row.timing?.let { row.choice to it.seconds } }
                         .minByOrNull { it.second }?.first
                     if (measured != null) preference = previous.key to measured
@@ -298,7 +329,7 @@ object Engine {
                 failed = true
             } finally {
                 benchmarking = false
-                val stopped = cancelled
+                val stopped = cancelled || backgrounded
                 cancelled = false
                 Llm.clearStop()
                 benchmarkMessage = when {
@@ -308,13 +339,18 @@ object Engine {
                     else -> "Fastest combined run for ${file.name}: ${measured.label}. Auto uses this result on the next matching load."
                 }
                 try {
-                    loadBackends(file, options, listOf(previous.choice) + previous.fallback, contextOverride = previous.key.context)
+                    if (backgrounded) {
+                        clearLoadedModel()
+                        status = "Model sleeping"
+                    } else {
+                        loadBackends(file, options, listOf(previous.choice) + previous.fallback, contextOverride = previous.key.context)
+                    }
                 } catch (_: Exception) {
                     status = "Could not restore ${file.name}."
                 } finally {
                     main.post {
                         loading = false
-                        trimIfIdle()
+                        suspendIfBackgrounded()
                     }
                 }
             }
@@ -349,10 +385,10 @@ object Engine {
         chatId = newId()
     }
 
-    fun openChat(id: String) {
+    fun openChat(id: String, history: List<Msg>) {
         if (generating) return
         messages.clear()
-        messages.addAll(store.loadChat(id))
+        messages.addAll(history)
         statsLine = ""
         chatId = id
     }
@@ -420,7 +456,8 @@ object Engine {
     private class Retrieval(val ranked: List<Passage>, val sources: List<Source>, val notes: String)
 
     fun send(text: String, image: Uri? = null) {
-        if (generating || !ready || text.isBlank()) return
+        if (!canSend || text.isBlank()) return
+        val file = File(settings.lastModel)
         val question = text.trim()
         val imageProjector = if (image != null) projector ?: return else null
         Llm.clearStop()
@@ -436,9 +473,16 @@ object Engine {
         worker.execute {
             var reply = Msg("assistant", "")
             try {
+                var current = loaded ?: loadBackends(file, s) ?: run {
+                    reply = reply.withStatus(if (cancelled) "Stopped." else status)
+                    return@execute
+                }
+                if (cancelled) {
+                    reply = reply.withStatus("Stopped.")
+                    return@execute
+                }
                 val pixels = image?.let { ChatImage.read(appCtx, it) }
                 val retrieval = if (s.webOn || s.docsOn) retrieve(question, history, s) else null
-                var current = checkNotNull(loaded)
                 val failures = mutableListOf<String>()
                 var finalOnly = false
                 var previousReasoning = ""
@@ -490,10 +534,17 @@ object Engine {
                             lastThinking = output.thinking
                         }
                     }
-                    val rc = Llm.generate(prompt.value.text, s.maxTokens, reasonLimit, stream, pixels)
+                    var rc = Llm.generate(prompt.value.text, s.maxTokens, reasonLimit, stream, pixels)
                     stream.flush()
                     output.finish()
                     reply = displayed(extra)
+                    if (current.choice.backend == Backend.NPU && Llm.contextSize() == 0) {
+                        hexagonStopped()
+                        clearLoadedModel()
+                        status = "Model sleeping"
+                        if ((rc >= 0 && reply.content.isNotBlank()) || cancelled) break
+                        rc = -7
+                    }
                     if (rc >= 0) {
                         if (reply.content.isBlank() && !finalOnly && !cancelled) {
                             finalOnly = true
@@ -544,8 +595,9 @@ object Engine {
                 messages[messages.lastIndex] = reply
                 store.saveChat(id, messages.toList())
                 main.post {
+                    chatsVersion++
                     generating = false
-                    trimIfIdle()
+                    suspendIfBackgrounded()
                 }
             }
         }

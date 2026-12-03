@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Xml
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
@@ -107,7 +108,8 @@ object Extract {
 
     private fun pdfFile(ctx: Context, f: File): String {
         initPdf(ctx)
-        val doc = PDDocument.load(f)
+        val buffers = MemoryUsageSetting.setupMixed(16L * 1024 * 1024).setTempDir(ctx.cacheDir)
+        val doc = PDDocument.load(f, buffers)
         try {
             val t = PDFTextStripper().getText(doc).trim()
             if (t.isEmpty()) error("No text found. This looks like a scanned PDF, and OCR is not available yet.")

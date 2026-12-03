@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.AtomicFile
+import android.util.JsonReader
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -201,15 +202,29 @@ class AppStore(private val ctx: Context) {
 
     // ---- chats ----
     fun listChats(): List<ChatMeta> =
-        (chatsDir.listFiles { f -> f.name.endsWith(".json") } ?: emptyArray()).mapNotNull {
+        (chatsDir.listFiles { f -> f.name.endsWith(".json") } ?: emptyArray()).mapNotNull { file ->
             try {
-                val j = JSONObject(it.readText())
-                ChatMeta(j.getString("id"), j.optString("title", "Chat"), j.optLong("updated", it.lastModified()))
+                JsonReader(file.reader(Charsets.UTF_8)).use { reader ->
+                    reader.beginObject()
+                    var id: String? = null
+                    var title: String? = null
+                    var updated: Long? = null
+                    while (reader.hasNext() && (id == null || title == null || updated == null)) {
+                        when (reader.nextName()) {
+                            "id" -> id = reader.nextString()
+                            "title" -> title = reader.nextString()
+                            "updated" -> updated = reader.nextLong()
+                            else -> reader.skipValue()
+                        }
+                    }
+                    id?.let { ChatMeta(it, title ?: "Chat", updated ?: file.lastModified()) }
+                }
             } catch (_: Exception) { null }
         }.sortedByDescending { it.updated }
 
     fun loadChat(id: String): List<Msg> = try {
-        val a = JSONObject(File(chatsDir, "$id.json").readText()).getJSONArray("messages")
+        val a = JSONObject(AtomicFile(File(chatsDir, "$id.json")).readFully().toString(Charsets.UTF_8))
+            .getJSONArray("messages")
         List(a.length()) { i ->
             val m = a.getJSONObject(i)
             val role = m.getString("r")
@@ -228,9 +243,16 @@ class AppStore(private val ctx: Context) {
         messages.forEach { arr.put(JSONObject().put("r", it.role).put("c", it.content).put("x", it.extra)
             .put("t", it.reasoning).put("i", it.image)) }
         val j = JSONObject().put("id", id).put("title", title).put("updated", System.currentTimeMillis()).put("messages", arr)
-        try { File(chatsDir, "$id.json").writeText(j.toString()) } catch (_: Exception) {}
+        val file = AtomicFile(File(chatsDir, "$id.json"))
+        val output = try { file.startWrite() } catch (_: Exception) { return }
+        try {
+            output.write(j.toString().toByteArray(Charsets.UTF_8))
+            file.finishWrite(output)
+        } catch (_: Exception) {
+            file.failWrite(output)
+        }
     }
 
-    fun deleteChat(id: String) { File(chatsDir, "$id.json").delete() }
+    fun deleteChat(id: String) { AtomicFile(File(chatsDir, "$id.json")).delete() }
     fun deleteModel(f: File) { modelParts(f).forEach { it.delete() } }
 }

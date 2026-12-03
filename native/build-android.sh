@@ -10,6 +10,8 @@ if "$ndk_bin/aarch64-linux-android34-clang" -mtune=oryon-1 -x c -fsyntax-only - 
 fi
 echo "AArch64 C and C++ flags: $arm_flags"
 
+git -c safe.directory="$PWD" apply -- iqoo_jni/hexagon-idle.patch
+
 # The upstream CMake file builds every supported DSP by default. SM8850 only needs v81.
 sed -i -E '/^build_htp_skel\(v[0-9]+\)$/ { /^build_htp_skel\(v81\)$/!d; }' ggml/src/ggml-hexagon/CMakeLists.txt
 test "$(grep -c '^build_htp_skel(v' ggml/src/ggml-hexagon/CMakeLists.txt)" = 1

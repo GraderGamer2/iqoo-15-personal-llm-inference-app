@@ -50,6 +50,7 @@ struct State {
     int nCtx   = 0;
     int ctxUsed = 0;
     int accelerator = 0;
+    int htpSessions = 0;
     int reusedTokens = 0;
 
     // sampling settings
@@ -64,6 +65,9 @@ struct State {
 State g;
 std::atomic<bool> g_stop{false};
 bool htpReady = false;
+ggml_backend_reg_t htpRegistry = nullptr;
+bool (*htpSetActiveSessions)(ggml_backend_reg_t, int) = nullptr;
+void (*htpReleaseSessions)(ggml_backend_reg_t) = nullptr;
 
 void noLog(ggml_log_level, const char *, void *) {}
 bool abortCb(void *) { return g_stop.load(); }
@@ -142,9 +146,40 @@ void unloadAll() {
     g.nCtx = 0;
     g.ctxUsed = 0;
     g.accelerator = 0;
+    g.htpSessions = 0;
     g.reusedTokens = 0;
     g.promptTokens = g.promptTps = g.genTokens = g.genTps = 0;
 }
+
+// The NPU's performance votes are scoped to native work, including all error and stop paths.
+class HexagonWork {
+    bool active_;
+public:
+    bool resumed;
+
+    explicit HexagonWork(int sessions) :
+        active_(sessions > 0 && htpReady),
+        resumed(sessions == 0 || (active_ && htpSetActiveSessions(htpRegistry, sessions))) {}
+
+    HexagonWork(const HexagonWork &) = delete;
+    HexagonWork & operator=(const HexagonWork &) = delete;
+
+    bool idle() noexcept {
+        if (!active_) return true;
+        active_ = false;
+        try {
+            if (g.ctx) llama_synchronize(g.ctx);
+            if (htpSetActiveSessions(htpRegistry, 0)) return true;
+        } catch (const std::exception &) { }
+        // A driver that cannot release its votes must not keep a live accelerator context.
+        unloadAll();
+        htpReleaseSessions(htpRegistry);
+        htpReady = false;
+        return false;
+    }
+
+    ~HexagonWork() { idle(); }
+};
 
 void clearContext() {
     if (g.ctx) llama_memory_clear(llama_get_memory(g.ctx), false);
@@ -290,18 +325,15 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeInit(JNIEnv * env, jobject, j
     // This uses the public library granted by Android's manifest/firmware.
     void * rpc = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
     if (!rpc) return 2;
-    const auto reg = ggml_backend_load((dir + "/libggml-hexagon.so").c_str());
+    htpRegistry = ggml_backend_load((dir + "/libggml-hexagon.so").c_str());
     dlclose(rpc);
-    auto * dev = reg ? findDevice(2) : nullptr;
-    if (!dev) return 3;
-    try {
-        auto * probe = ggml_backend_dev_init(dev, nullptr);
-        if (!probe) return 4;
-        ggml_backend_free(probe);
-        htpReady = true;
-    } catch (const std::exception &) {
-        return 4;
-    }
+    if (!htpRegistry || !findDevice(2)) return 3;
+    htpSetActiveSessions = reinterpret_cast<decltype(htpSetActiveSessions)>(
+        ggml_backend_reg_get_proc_address(htpRegistry, "ggml_backend_hexagon_set_active_sessions"));
+    htpReleaseSessions = reinterpret_cast<decltype(htpReleaseSessions)>(
+        ggml_backend_reg_get_proc_address(htpRegistry, "ggml_backend_hexagon_release_sessions"));
+    if (!htpSetActiveSessions || !htpReleaseSessions) return 4;
+    htpReady = true;
     return 0;
 }
 
@@ -331,24 +363,23 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
         jboolean automaticContext) try {
     unloadAll();
     const std::string p = toStr(env, path);
+    const int wanted = backend == 2 ? std::clamp((int) sessions, 1, 3) : 0;
+    HexagonWork work(wanted);
+    if (!work.resumed) return htpReady ? -11 : -4;
 
     llama_model_params mp = llama_model_default_params();
     mp.load_mode = useMmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     std::vector<ggml_backend_dev_t> devs;
     if (backend == 2) {
-        if (!htpReady) return -4;
-        const int wanted = std::clamp((int) sessions, 1, 3);
         for (size_t i = 0; i < ggml_backend_dev_count() && (int) devs.size() < wanted; ++i) {
             auto * device = ggml_backend_dev_get(i);
             if (deviceBackend(device) != 2) continue;
-            if (!devs.empty()) {
-                // Open secondary sessions before loading weights so a driver rejection is cheap to recover from.
-                try {
-                    auto * probe = ggml_backend_dev_init(device, nullptr);
-                    if (!probe) return -11;
-                    ggml_backend_free(probe);
-                } catch (const std::exception &) { return -11; }
-            }
+            // Open sessions on demand, before reading weights, so driver rejection is cheap.
+            try {
+                auto * probe = ggml_backend_dev_init(device, nullptr);
+                if (!probe) return -11;
+                ggml_backend_free(probe);
+            } catch (const std::exception &) { return -11; }
             devs.push_back(device);
         }
         if ((int) devs.size() != wanted) return -11;
@@ -409,11 +440,12 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
     g.nBatch = (int) llama_n_batch(g.ctx);
     g.nCtx   = (int) llama_n_ctx(g.ctx);
     g.accelerator = backend;
+    g.htpSessions = wanted;
     g.batch  = llama_batch_ext_init(g.ctx);
     if (!g.batch) { unloadAll(); return -2; }
     llama_set_abort_callback(g.ctx, abortCb, nullptr);
     try { g.tmpls = common_chat_templates_init(g.model, ""); } catch (...) { g.tmpls.reset(); }
-    return 0;
+    return work.idle() ? 0 : -12;
 } catch (const std::exception &) {
     unloadAll();
     return -2;
@@ -568,6 +600,8 @@ JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeStats(JNIEnv * env, jo
 // Replay fixed tokens, so prompt and decode timings use the same work on every backend.
 JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeBenchmark(JNIEnv * env, jobject) try {
     if (!g.ctx || !g.batch || g.nCtx < 128 || g_stop.load()) return nullptr;
+    HexagonWork work(g.htpSessions);
+    if (!work.resumed) return nullptr;
     struct Cleanup { ~Cleanup() { clearContext(); } } cleanup;
     clearContext();
     const std::string sentence = "The notes describe how the project was built and how each change was verified. ";
@@ -643,6 +677,8 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         nPrompt = (int) mtmd_helper_get_n_tokens(chunks.get());
     }
     if (nPrompt < 1 || nPrompt >= g.nCtx - 1) return -5;
+    HexagonWork work(g.htpSessions);
+    if (!work.resumed) return -7;
     const int capacity = g.nCtx - nPrompt - 1;
     auto limits = makeLimits(capacity, maxReply, maxReasoning);
 

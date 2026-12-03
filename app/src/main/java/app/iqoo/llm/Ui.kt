@@ -150,13 +150,15 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
             TopAppBar(
                 title = {
                     Column(Modifier.clickable { go(Screen.Models) }) {
-                        Text(Engine.modelName ?: "nkz's Inference", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        Text(Engine.modelName ?: Engine.settings.lastModel.takeIf { it.isNotEmpty() }
+                            ?.let { File(it).nameWithoutExtension } ?: "nkz's Inference", maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium)
                         val context = if (Engine.activeContext > 0) " · ${Engine.activeContext} context" else ""
                         val summary = when {
                             active == null || Engine.loading -> Engine.status
                             Engine.backendReport.isNotEmpty() -> "${Engine.activeBackendLabel}$context · fallback"
-                            else -> Engine.activeBackendLabel + context
+                            Engine.generating -> Engine.activeBackendLabel + context
+                            else -> "${Engine.activeBackendLabel}$context · idle"
                         }
                         Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -209,7 +211,7 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                         PlainChip("Think", Engine.settings.thinking) {
                             Engine.set { it.copy(thinking = !it.thinking) }; Engine.persistSettings()
                         }
-                        if (Engine.ready && Engine.projector != null) {
+                        if (Engine.canSend && Engine.projector != null) {
                             PlainChip("Image", image != null) { imagePicker.launch(arrayOf("image/*")) }
                         }
                     }
@@ -240,7 +242,7 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                                     setInput("")
                                     setImage(null)
                                 },
-                                enabled = Engine.ready && input.isNotBlank() && (image == null || Engine.projector != null),
+                                enabled = Engine.canSend && input.isNotBlank() && (image == null || Engine.projector != null),
                             ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
                         }
                     }
@@ -252,7 +254,7 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
             Engine.nativeError?.let { Banner(it) }
             if (msgs.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                    if (!Engine.ready && !Engine.loading) {
+                    if (!Engine.hasModel && !Engine.loading) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("Choose a model to start", style = MaterialTheme.typography.headlineSmall)
                             Spacer(Modifier.height(12.dp))
@@ -370,32 +372,46 @@ fun Banner(text: String) {
 fun ChatsScreen(go: (Screen) -> Unit) {
     var refresh by remember { mutableIntStateOf(0) }
     var confirm by remember { mutableStateOf<String?>(null) }
-    val chats = remember(refresh, Engine.generating) { Engine.store.listChats() }
+    var opening by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val chats by produceState<List<ChatMeta>?>(null, refresh, Engine.chatsVersion) {
+        value = withContext(Dispatchers.IO) { Engine.store.listChats() }
+    }
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Chats") },
             navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Resume chat") } },
             actions = {
-                IconButton({ Engine.newChat(); go(Screen.Chat) }, enabled = !Engine.generating) {
+                IconButton({ Engine.newChat(); go(Screen.Chat) }, enabled = !Engine.generating && !opening) {
                     Icon(Icons.Filled.Add, "New chat")
                 }
                 IconButton({ go(Screen.Settings) }) { Icon(Icons.Filled.Settings, "Settings") }
             },
         )
     }) { pad ->
-        if (chats.isEmpty()) {
+        val saved = chats
+        val canEdit = !Engine.generating && !opening
+        if (saved.isNullOrEmpty()) {
             Box(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No saved chats yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (saved == null) "Loading chats…" else "No saved chats yet.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else LazyColumn(Modifier.padding(pad)) {
-            items(chats, key = { it.id }) { c ->
-                Row(Modifier.fillMaxWidth().clickable(enabled = !Engine.generating) { Engine.openChat(c.id); go(Screen.Chat) }
+            items(saved, key = { it.id }) { c ->
+                Row(Modifier.fillMaxWidth().clickable(enabled = canEdit) {
+                    opening = true
+                    scope.launch {
+                        val history = withContext(Dispatchers.IO) { Engine.store.loadChat(c.id) }
+                        Engine.openChat(c.id, history)
+                        go(Screen.Chat)
+                    }
+                }
                     .padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(c.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (confirm == c.id) {
-                        TextButton({ Engine.store.deleteChat(c.id); if (Engine.chatId == c.id) Engine.newChat(); confirm = null; refresh++ }, enabled = !Engine.generating) { Text("Delete?") }
+                        TextButton({ Engine.store.deleteChat(c.id); if (Engine.chatId == c.id) Engine.newChat(); confirm = null; refresh++ }, enabled = canEdit) { Text("Delete?") }
                     } else {
-                        IconButton({ confirm = c.id }, enabled = !Engine.generating) { Icon(Icons.Filled.Delete, "Delete chat") }
+                        IconButton({ confirm = c.id }, enabled = canEdit) { Icon(Icons.Filled.Delete, "Delete chat") }
                     }
                 }
                 HorizontalDivider()
@@ -460,17 +476,20 @@ fun ModelsScreen(go: (Screen) -> Unit) {
         LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
             item("model-actions") {
                 Column {
-                    if (Engine.ready) {
+                    if (Engine.hasModel) {
                         Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
                             color = MaterialTheme.colorScheme.secondaryContainer) {
                             Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(Engine.modelName.orEmpty(), style = MaterialTheme.typography.titleMedium,
+                                    Text(Engine.modelName ?: File(Engine.settings.lastModel).nameWithoutExtension,
+                                        style = MaterialTheme.typography.titleMedium,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Text("${Engine.activeBackendLabel} · ${Engine.activeContext} context",
+                                    Text(if (Engine.ready) "${Engine.activeBackendLabel} · ${Engine.activeContext} context" else Engine.status,
                                         style = MaterialTheme.typography.bodySmall)
                                 }
-                                TextButton({ Engine.unload() }, enabled = !busy) { Text("Unload") }
+                                TextButton({ Engine.unload() }, enabled = !busy) {
+                                    Text(if (Engine.ready) "Unload" else "Deselect")
+                                }
                             }
                         }
                         Spacer(Modifier.height(12.dp))
@@ -601,11 +620,15 @@ fun SettingsScreen(go: (Screen) -> Unit) {
             if (s.q8Kv) Hint("This cache format requires flash attention. The selected model and backend must support it.")
             Toggle("Memory-map model file", s.mmap) { Engine.set { st -> st.copy(mmap = it) }; Engine.persistSettings() }
             Hint("Engine changes apply the next time a model is loaded.")
-            if (Engine.ready) {
+            if (Engine.hasModel) {
                 val file = File(s.lastModel)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton({ Engine.loadModel(file) }, enabled = file.isFile && engineIdle) { Text("Reload model") }
-                    TextButton({ Engine.unload() }, enabled = engineIdle) { Text("Unload model") }
+                    OutlinedButton({ Engine.loadModel(file) }, enabled = Engine.initialized && engineIdle) {
+                        Text(if (Engine.ready) "Reload model" else "Load model")
+                    }
+                    TextButton({ Engine.unload() }, enabled = engineIdle) {
+                        Text(if (Engine.ready) "Unload model" else "Deselect model")
+                    }
                 }
             }
 
@@ -652,7 +675,7 @@ fun SettingsScreen(go: (Screen) -> Unit) {
 @Composable
 private fun BackendBenchmark() {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        OutlinedButton(Engine::benchmarkModel, enabled = Engine.ready && !Engine.generating) { Text("Benchmark model") }
+        OutlinedButton(Engine::benchmarkModel, enabled = Engine.canSend) { Text("Benchmark model") }
         if (Engine.benchmarking) TextButton(Engine::stopBenchmark) { Text("Stop benchmark") }
     }
     if (Engine.benchmarkMessage.isNotEmpty()) Hint(Engine.benchmarkMessage)

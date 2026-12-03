@@ -47,6 +47,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,7 +56,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Locale
-import kotlin.concurrent.thread
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 
 private fun count(n: Long): String = when {
     n >= 1_000_000 -> "%.1fM".format(n / 1_000_000.0)
@@ -81,35 +87,52 @@ fun DiscoverScreen(go: (Screen) -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<HfModel?>(null) }
     var entries by remember { mutableStateOf<List<HfEntry>?>(null) }
+    var request by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
 
-    fun runSearch() {
+    fun load(block: suspend () -> Unit) {
+        request?.cancel()
         loading = true
         error = null
-        val q = query
-        val so = sort
-        thread {
-            try { results = Hf.search(q, so) } catch (e: Throwable) { error = netError(e) }
-            loading = false
+        request = scope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = netError(e)
+            } finally {
+                if (isActive) loading = false
+            }
         }
     }
+
+    fun runSearch() {
+        val q = query
+        val so = sort
+        load { results = runInterruptible(Dispatchers.IO) { Hf.search(q, so) } }
+    }
+
     fun open(m: HfModel) {
         selected = m
         entries = null
-        loading = true
+        load { entries = runInterruptible(Dispatchers.IO) { Hf.entries(m.id) } }
+    }
+
+    fun closeRepo() {
+        request?.cancel()
+        selected = null
+        loading = false
         error = null
-        thread {
-            try { entries = Hf.entries(m.id) } catch (e: Throwable) { error = netError(e) }
-            loading = false
-        }
     }
     LaunchedEffect(Unit) { if (results.isEmpty()) runSearch() }
-    BackHandler(enabled = selected != null) { selected = null; error = null }
+    BackHandler(enabled = selected != null, onBack = ::closeRepo)
 
     Scaffold(topBar = {
         TopAppBar(
             title = { Text(selected?.id ?: "Hugging Face", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             navigationIcon = {
-                IconButton({ if (selected != null) { selected = null; error = null } else go(Screen.Models) }) {
+                IconButton({ if (selected != null) closeRepo() else go(Screen.Models) }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
                 }
             },

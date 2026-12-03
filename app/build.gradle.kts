@@ -14,8 +14,8 @@ android {
         applicationId = "app.iqoo.llm"
         minSdk = 36                       // iQOO 15 ships Android 16
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.5.0"
+        versionCode = 8
+        versionName = "0.5.1"
         ndk { abiFilters += "arm64-v8a" }  // the phone's only ABI
     }
 
@@ -55,7 +55,12 @@ android {
             useLegacyPackaging = true             // libs must exist as real files: the NPU loads its skeleton from disk
             keepDebugSymbols += "**/*.so"         // already stripped in CI; also keeps the Hexagon ELF files untouched
         }
-        resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            // These tables are consumed only by Picnic and SIKE, outside the PDF reader's algorithms.
+            excludes += "/org/bouncycastle/pqc/crypto/picnic/lowmc.properties"
+            excludes += "/org/bouncycastle/pqc/crypto/sike/*.properties"
+        }
     }
 
     dependenciesInfo {                            // no Google dependency-metadata blob inside the APK

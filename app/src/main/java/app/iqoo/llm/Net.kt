@@ -3,6 +3,7 @@ package app.iqoo.llm
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
@@ -35,11 +36,16 @@ object Net {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)
         while (out.size() < maxBytes) {
+            checkInterrupted()
             val n = input.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
             if (n < 0) break
             out.write(buf, 0, n)
         }
         return out.toByteArray()
+    }
+
+    private fun checkInterrupted() {
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException("Request canceled")
     }
 
     /** One request with manual redirect handling. Throws [HttpError] for 4xx/5xx. */
@@ -57,6 +63,7 @@ object Net {
         var b = body
         var requestHeaders = headers
         for (hop in 0..5) {
+            checkInterrupted()
             val u = URL(current)
             if (u.protocol != "https") throw IOException("Only HTTPS pages are supported")
             if (checkHosts && !isSafeHost(u.host)) throw IOException("Blocked address")
