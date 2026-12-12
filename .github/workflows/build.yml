@@ -94,6 +94,9 @@ jobs:
         run: |
           set -o pipefail
           for attempt in 1 2 3 4 5; do
+            # A 429 can disable the entire repository for a Gradle invocation.
+            # Alternate endpoints for both plugin markers and app dependencies.
+            export IQOO_CENTRAL_MIRROR=$((attempt % 2))
             if gradle :app:test :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log; then exit 0; fi
             if ! grep -qE "status code (429|50[0234])|Read timed out|Connection reset|Temporary failure in name resolution" build.log; then exit 1; fi
             if [ "$attempt" -eq 5 ]; then exit 1; fi
