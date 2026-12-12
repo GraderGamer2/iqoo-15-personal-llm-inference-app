@@ -46,13 +46,15 @@ index 966219e..e4f70c2 100644
          }
      }
 
-@@ -3476,8 +3466,51 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
+@@ -3476,8 +3466,55 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int mai
      return &dev_ctx->buffer_type;
  }
 
 +// These hooks are called on the app's inference thread. Model and context buffers must
 +// be freed before closing sessions after a power-control error.
 +static bool ggml_backend_hexagon_set_session_power(ggml_backend_reg_t reg, int count, int profile) {
++    // Host-side completion waits are independent of the HTP clock vote.
++    static const int driver_poll = opt_oppoll;
 +    const int previous_mode = opt_power_mode;
 +    if (count > 0) {
 +        // Match NpuPowerProfile in the app. New sessions inherit the requested mode.
@@ -62,6 +64,8 @@ index 966219e..e4f70c2 100644
 +            case 2: opt_power_mode = HTP_POWER_MODE_BALANCED; break;
 +            default: return false;
 +        }
++        opt_oppoll = profile == 2 ? 0 : profile == 1 && driver_poll > 2 ? 2 : driver_poll;
++        // The original zero is preserved on drivers without nonblocking reads.
 +    }
 +    bool ok = true;
 +    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {

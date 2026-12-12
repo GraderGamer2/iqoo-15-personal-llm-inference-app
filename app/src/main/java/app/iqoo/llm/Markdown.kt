@@ -47,13 +47,15 @@ internal sealed interface MarkdownBlock {
 
 /** Parses model text into immutable display data. No HTML rendering or remote images. */
 internal object Markdown {
-    private val parser = Parser.builder()
+    private fun parser(spans: IncludeSourceSpans) = Parser.builder()
         .extensions(listOf(TablesExtension.create(), StrikethroughExtension.create()))
-        .includeSourceSpans(IncludeSourceSpans.BLOCKS)
+        .includeSourceSpans(spans)
         .build()
+    private val finalParser = parser(IncludeSourceSpans.NONE)
+    private val streamingParser = parser(IncludeSourceSpans.BLOCKS)
     private val bareUrl = Regex("""https?://[^\s<>"`]+""", RegexOption.IGNORE_CASE)
 
-    fun parse(text: String): List<MarkdownBlock> = blocks(parser.parse(text))
+    fun parse(text: String): List<MarkdownBlock> = blocks(finalParser.parse(text))
 
     /** Retain completed top-level blocks and reparse the changing tail until the reply ends. */
     class Streaming {
@@ -62,15 +64,15 @@ internal object Markdown {
         private var settled = emptyList<MarkdownBlock>()
         private val definition = Regex("] *:")
 
-        fun parse(text: String, streaming: Boolean): List<MarkdownBlock> {
-            if (!streaming || !text.startsWith(previous) || definition.containsMatchIn(text)) {
+        fun parse(text: String): List<MarkdownBlock> {
+            if (!text.startsWith(previous) || definition.containsMatchIn(text)) {
                 previous = ""
                 offset = 0
                 settled = emptyList()
                 return Markdown.parse(text)
             }
             if (text.length < 1024) return Markdown.parse(text)
-            val nodes = parser.parse(text.substring(offset)).children().toList()
+            val nodes = streamingParser.parse(text.substring(offset)).children().toList()
             val tail = (nodes.size - 2).coerceAtLeast(0)
             val boundary = nodes.getOrNull(tail)?.sourceSpans?.firstOrNull()
             val rendered = nodes.map(::block)

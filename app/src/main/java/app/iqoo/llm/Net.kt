@@ -11,7 +11,7 @@ import java.net.URLEncoder
 
 class HttpError(val code: Int, val retryAfterSec: Int = 0) : IOException("HTTP $code")
 
-class Response(val code: Int, val finalUrl: String, val contentType: String, val body: ByteArray, val retryAfterSec: Int) {
+class Response(val contentType: String, val body: ByteArray) {
     val text: String get() = String(body, Charsets.UTF_8)
 }
 
@@ -96,7 +96,7 @@ object Net {
                 val retry = c.getHeaderField("Retry-After")?.trim()?.toIntOrNull() ?: 0
                 if (code >= 400) throw HttpError(code, retry)
                 val data = c.inputStream.use { readLimited(it, maxBytes) }
-                return Response(code, current, c.contentType ?: "", data, retry)
+                return Response(c.contentType ?: "", data)
             } finally {
                 c.disconnect()
             }
@@ -111,13 +111,8 @@ object Html {
     private val comments = Regex("(?s)<!--.*?-->")
     private val blocks = Regex("(?i)</?(p|div|br|li|tr|h[1-6]|section|article|ul|ol|table|blockquote|pre|header)\\b[^>]*>")
     private val tags = Regex("<[^>]+>")
-    private val titleRe = Regex("(?is)<title[^>]*>(.*?)</title>")
-    private val whitespace = Regex("\\s+")
     private val inlineSpace = Regex("[ \\t\\u00A0]+")
     private val entity = Regex("&(#x?[0-9a-fA-F]+|[a-zA-Z]+);")
-
-    fun title(html: String): String =
-        titleRe.find(html)?.groupValues?.get(1)?.let { decode(it).trim().replace(whitespace, " ") } ?: ""
 
     fun toText(html: String): String {
         var s = drop.replace(html, " ")

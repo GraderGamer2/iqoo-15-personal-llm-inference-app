@@ -1,7 +1,7 @@
 package app.iqoo.llm
 
 /** Splits model output even when a delimiter is broken across several tokens. */
-internal class ReplyStream(prompt: FormattedPrompt? = null) {
+internal class ReplyStream(prompt: FormattedPrompt? = null, private val prior: String = "") {
     private enum class Action { START, END, FINAL, HIDE, FENCE, INLINE }
     private data class Marker(val text: String, val action: Action)
 
@@ -35,12 +35,18 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
     private var inFence = false
     private var inCode = false
     private var finished = false
+    private var cachedAnswer = ""
+    private var cachedReasoning = prior
+    private var cachedReasoningLength = 0
+    private var previewAnswerSize = -1
+    private var previewReasoningSize = -1
+    private var previewThinking = false
     val thinking get() = inReasoning && !finished
     val textLength get() = answer.length + reasoning.length
 
     init {
         val prefix = prompt?.assistantPrefix.orEmpty()
-        val lastTransition = markers.filter { it.action in listOf(Action.START, Action.END, Action.FINAL) }
+        val lastTransition = markers.filter { it.action == Action.START || it.action == Action.END || it.action == Action.FINAL }
             .maxByOrNull { prefix.lastIndexOf(it.text) }
         sawBoundary = lastTransition != null && prefix.contains(lastTransition.text)
         inReasoning = sawBoundary && lastTransition?.action == Action.START
@@ -56,10 +62,39 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
         finished = true
     }
 
-    fun message(extra: String = "") = Msg(
-        "assistant", answer.toString().let { if (finished) it.trimEnd() else it },
-        extra, reasoning.toString().trim(), thinking = thinking,
-    )
+    /** A collapsed, growing thought needs just its header. Keep the full buffers for
+     * expansion, the transition to the answer, and the final saved message. */
+    fun preview(expanded: Boolean): Msg? {
+        val visibleThought = if (expanded || !thinking) reasoning.length else -1
+        if (previewThinking == thinking && previewReasoningSize == visibleThought &&
+            previewAnswerSize == answer.length) return null
+        previewThinking = thinking
+        previewReasoningSize = visibleThought
+        previewAnswerSize = answer.length
+        return snapshot("", visibleThought >= 0)
+    }
+
+    fun message(extra: String = "") = snapshot(extra, true)
+
+    private fun snapshot(extra: String, showThought: Boolean): Msg {
+        if (cachedAnswer.length != answer.length) cachedAnswer = answer.toString()
+        if (showThought && cachedReasoningLength != reasoning.length) {
+            // Trim before making the snapshot to avoid copying the entire thought twice.
+            var first = 0
+            var end = reasoning.length
+            while (first < end && reasoning[first].isWhitespace()) first++
+            while (end > first && reasoning[end - 1].isWhitespace()) end--
+            val text = reasoning.substring(first, end)
+            cachedReasoning = when {
+                prior.isEmpty() -> text
+                text.isEmpty() -> prior
+                else -> "$prior\n\n$text"
+            }
+            cachedReasoningLength = reasoning.length
+        }
+        return Msg("assistant", if (finished) cachedAnswer.trimEnd() else cachedAnswer,
+            extra, if (showThought) cachedReasoning else "", thinking = thinking)
+    }
 
     private fun drain(atEnd: Boolean) {
         var pos = 0
@@ -100,6 +135,8 @@ internal class ReplyStream(prompt: FormattedPrompt? = null) {
                     if (!sawBoundary && reasoning.isEmpty()) {
                         reasoning.append(answer)
                         answer.clear()
+                        cachedAnswer = ""
+                        previewAnswerSize = -1
                     }
                     sawBoundary = true
                     inReasoning = false

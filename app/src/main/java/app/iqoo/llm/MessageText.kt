@@ -24,7 +24,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -64,11 +63,16 @@ import org.commonmark.ext.gfm.tables.TableCell
 @Composable
 internal fun MessageText(text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyMedium,
                          streaming: Boolean = false) {
-    val latest by rememberUpdatedState(text to streaming)
-    val blocks by produceState(emptyList<MarkdownBlock>()) {
-        val parser = Markdown.Streaming()
-        snapshotFlow { latest }.conflate().collect { (current, ongoing) ->
-            value = withContext(Dispatchers.Default) { parser.parse(current, ongoing) }
+    val latest by rememberUpdatedState(text)
+    val blocks by produceState(emptyList<MarkdownBlock>(), streaming, if (streaming) null else text) {
+        if (streaming) {
+            val parser = Markdown.Streaming()
+            snapshotFlow { latest }.conflate().collect { current ->
+                value = withContext(Dispatchers.Default) { parser.parse(current) }
+            }
+        } else {
+            // A completed bubble has no stream to observe. Parse it once off the UI thread.
+            value = withContext(Dispatchers.Default) { Markdown.parse(text) }
         }
     }
     RenderBlocks(blocks, style, modifier)
@@ -77,39 +81,41 @@ internal fun MessageText(text: String, modifier: Modifier = Modifier, style: Tex
 @Composable
 private fun RenderBlocks(blocks: List<MarkdownBlock>, style: TextStyle, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        blocks.forEachIndexed { index, block ->
-            key(index) {
-                when (block) {
-                    is MarkdownBlock.Prose -> {
-                        val heading = when (block.heading) {
-                            0 -> style
-                            1 -> MaterialTheme.typography.headlineSmall
-                            2 -> MaterialTheme.typography.titleLarge
-                            3 -> MaterialTheme.typography.titleMedium
-                            else -> style
-                        }
-                        val format = if (block.heading > 0) heading.copy(fontWeight = FontWeight.SemiBold) else heading
-                        val layout = if (block.heading > 0) Modifier.padding(top = 8.dp).semantics { heading() } else Modifier
-                        InlineText(block.spans, format, layout)
-                    }
-                    is MarkdownBlock.Quote -> Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    ) {
-                        val accent = MaterialTheme.colorScheme.outline
-                        RenderBlocks(block.blocks, style, Modifier.fillMaxWidth().drawBehind {
-                            drawLine(accent, Offset(2.dp.toPx(), 0f), Offset(2.dp.toPx(), size.height), 3.dp.toPx())
-                        }.padding(start = 15.dp, end = 12.dp, top = 10.dp, bottom = 10.dp))
-                    }
-                    is MarkdownBlock.Items -> RenderList(block, style)
-                    is MarkdownBlock.CodeSample -> CodeSample(block, style)
-                    is MarkdownBlock.Table -> RenderTable(block)
-                    MarkdownBlock.Rule -> HorizontalDivider()
-                }
+        for (block in blocks) RenderBlock(block, style)
+    }
+}
+
+// Give settled blocks their own recomposition scope as the last block grows.
+@Composable
+private fun RenderBlock(block: MarkdownBlock, style: TextStyle) {
+    when (block) {
+        is MarkdownBlock.Prose -> {
+            val heading = when (block.heading) {
+                0 -> style
+                1 -> MaterialTheme.typography.headlineSmall
+                2 -> MaterialTheme.typography.titleLarge
+                3 -> MaterialTheme.typography.titleMedium
+                else -> style
             }
+            val format = if (block.heading > 0) heading.copy(fontWeight = FontWeight.SemiBold) else heading
+            val layout = if (block.heading > 0) Modifier.padding(top = 8.dp).semantics { heading() } else Modifier
+            InlineText(block.spans, format, layout)
         }
+        is MarkdownBlock.Quote -> Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ) {
+            val accent = MaterialTheme.colorScheme.outline
+            RenderBlocks(block.blocks, style, Modifier.fillMaxWidth().drawBehind {
+                drawLine(accent, Offset(2.dp.toPx(), 0f), Offset(2.dp.toPx(), size.height), 3.dp.toPx())
+            }.padding(start = 15.dp, end = 12.dp, top = 10.dp, bottom = 10.dp))
+        }
+        is MarkdownBlock.Items -> RenderList(block, style)
+        is MarkdownBlock.CodeSample -> CodeSample(block, style)
+        is MarkdownBlock.Table -> RenderTable(block)
+        MarkdownBlock.Rule -> HorizontalDivider()
     }
 }
 

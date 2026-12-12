@@ -27,14 +27,20 @@ internal data class ChatImage(val rgb: ByteArray, val width: Int, val height: In
             try {
                 val width = bitmap.width
                 val height = bitmap.height
-                val pixels = IntArray(width * height)
-                bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-                val rgb = ByteArray(pixels.size * 3)
-                for (i in pixels.indices) {
-                    val color = pixels[i]
-                    rgb[3 * i] = (color ushr 16).toByte()
-                    rgb[3 * i + 1] = (color ushr 8).toByte()
-                    rgb[3 * i + 2] = color.toByte()
+                // Convert in strips so a 1024-square input needs 128 KiB of ARGB scratch.
+                val rows = minOf(height, 32)
+                val pixels = IntArray(width * rows)
+                val rgb = ByteArray(width * height * 3)
+                var offset = 0
+                for (y in 0 until height step rows) {
+                    val count = minOf(rows, height - y)
+                    bitmap.getPixels(pixels, 0, width, 0, y, width, count)
+                    for (i in 0 until width * count) {
+                        val color = pixels[i]
+                        rgb[offset++] = (color ushr 16).toByte()
+                        rgb[offset++] = (color ushr 8).toByte()
+                        rgb[offset++] = color.toByte()
+                    }
                 }
                 return ChatImage(rgb, width, height)
             } finally {

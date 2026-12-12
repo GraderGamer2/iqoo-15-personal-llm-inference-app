@@ -25,13 +25,16 @@ class DocStore(root: File) {
     private var indexChars = 0L
     private val indexLimit = 300_000L
 
-    fun list(): List<DocMeta> =
+    private var catalog: List<DocMeta>? = null
+
+    @Synchronized
+    fun list(): List<DocMeta> = catalog ?:
         (dir.listFiles { f -> f.name.endsWith(".meta") } ?: emptyArray()).mapNotNull { f ->
             try {
                 val j = JSONObject(f.readText())
                 DocMeta(f.name.removeSuffix(".meta"), j.getString("name"), j.optInt("chars"), j.optInt("chunks"), j.optLong("added"))
             } catch (_: Exception) { null }
-        }.sortedByDescending { it.added }
+        }.sortedByDescending { it.added }.also { catalog = it }
 
     fun add(name: String, text: String): DocMeta {
         val id = UUID.randomUUID().toString()
@@ -42,6 +45,7 @@ class DocStore(root: File) {
         val meta = DocMeta(id, name, text.length, chunks.size, System.currentTimeMillis())
         File(dir, "$id.meta").writeText(
             JSONObject().put("name", name).put("chars", meta.chars).put("chunks", meta.chunks).put("added", meta.added).toString())
+        synchronized(this) { catalog = null }
         return meta
     }
 
@@ -71,6 +75,7 @@ class DocStore(root: File) {
 
     @Synchronized
     fun delete(id: String) {
+        catalog = null
         indexChars -= index.remove(id)?.chars ?: 0L
         File(dir, "$id.meta").delete()
         File(dir, "$id.chunks").delete()

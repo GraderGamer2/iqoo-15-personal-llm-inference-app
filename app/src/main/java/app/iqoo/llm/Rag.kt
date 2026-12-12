@@ -52,7 +52,7 @@ internal object Rag {
         val out = ArrayList<String>()
         val cur = StringBuilder()
         fun flush() { val t = cur.toString().trim(); if (t.isNotEmpty()) out.add(t); cur.setLength(0) }
-        for (para in text.split('\n')) {
+        for (para in text.splitToSequence('\n')) {
             val p = para.trim()
             if (p.isEmpty()) continue
             if (p.length > size) {
@@ -67,7 +67,7 @@ internal object Rag {
                 continue
             }
             if (cur.length + p.length + 1 > size) {
-                val tail = cur.toString().takeLast(overlap)
+                val tail = cur.substring((cur.length - overlap).coerceAtLeast(0))
                 flush()
                 cur.append(tail).append('\n')
             }
@@ -79,45 +79,70 @@ internal object Rag {
 
     /** Top [k] passages by BM25, at most [perSource] from any one source. */
     fun rank(passages: List<Passage>, query: String, k: Int, perSource: Int = 3): List<Passage> {
-        if (passages.isEmpty()) return emptyList()
+        if (passages.isEmpty() || k <= 0 || perSource <= 0) return emptyList()
         val q = LinkedHashSet<String>()
         forEachToken(query) { q.add(it) }
         if (q.isEmpty()) return passages.take(k)
-        val terms = passages.map { it.terms ?: index(it.text, q) }
-        val avg = (terms.sumOf { it.length.toLong() }.toDouble() / passages.size).coerceAtLeast(1.0)
-        val n = passages.size
-        val df = HashMap<String, Int>()
-        for (entry in terms) {
-            for (token in entry.counts.keys) {
-                if (token in q) df[token] = (df[token] ?: 0) + 1
+
+        val words = q.toTypedArray()
+        val frequencies = IntArray(words.size)
+        // A pasted document can itself be the query. Bound that case by the smaller vocabulary.
+        val positions = if (words.size > 32) words.withIndex().associate { it.value to it.index } else null
+        var length = 0L
+        val terms = passages.map { passage ->
+            val profile = passage.terms ?: index(passage.text, q)
+            length += profile.length
+            // A cached passage can have hundreds of words, but the query usually has only a few.
+            if (positions == null || words.size <= profile.counts.size) {
+                for (i in words.indices) if (words[i] in profile.counts) frequencies[i]++
+            } else {
+                for (word in profile.counts.keys) positions[word]?.let { frequencies[it]++ }
             }
+            profile
         }
-        val idf = q.mapNotNull { token ->
-            df[token]?.let { d -> token to ln(1.0 + (n - d + 0.5) / (d + 0.5)) }
+        val n = passages.size
+        val avg = (length.toDouble() / n).coerceAtLeast(1.0)
+        val idf = words.indices.mapNotNull { i ->
+            val d = frequencies[i]
+            if (d == 0) null else words[i] to ln(1.0 + (n - d + 0.5) / (d + 0.5))
         }
-        val k1 = 1.5
-        val b = 0.75
-        val scored = passages.indices.map { i ->
-            var s = 0.0
+        if (idf.isEmpty()) return emptyList()
+
+        // k is at most eight in Settings. Keep a stable, bounded ranking, replacing
+        // the worst hit from the same source if that source is already at its cap.
+        val limit = minOf(k, n)
+        val hits = ArrayList<Passage>(limit)
+        val scores = DoubleArray(limit)
+        for (i in passages.indices) {
             val profile = terms[i]
-            val normalization = k1 * (1 - b + b * profile.length / avg)
+            val normalization = 1.5 * (0.25 + 0.75 * profile.length / avg)
+            var score = 0.0
             for ((token, weight) in idf) {
                 val f = profile.counts[token] ?: continue
-                s += weight * (f * (k1 + 1)) / (f + normalization)
+                score += weight * (f * 2.5) / (f + normalization)
             }
-            i to s
-        }.filter { it.second > 0 }.sortedByDescending { it.second }
-        val used = HashMap<Int, Int>()
-        val out = ArrayList<Passage>()
-        for ((i, _) in scored) {
-            val p = passages[i]
-            val c = used[p.src] ?: 0
-            if (c >= perSource) continue
-            used[p.src] = c + 1
-            out.add(p)
-            if (out.size >= k) break
+            if (score <= 0 || (hits.size == limit && score <= scores.last())) continue
+            val candidate = passages[i]
+            var sameSource = 0
+            var end = minOf(hits.size, limit - 1)
+            for (j in hits.indices) {
+                if (hits[j].src == candidate.src && ++sameSource == perSource) {
+                    end = j
+                    break
+                }
+            }
+            if (end < hits.size && score <= scores[end]) continue
+            if (end == hits.size) hits.add(candidate)
+            var at = end
+            while (at > 0 && scores[at - 1] < score) {
+                hits[at] = hits[at - 1]
+                scores[at] = scores[at - 1]
+                at--
+            }
+            scores[at] = score
+            hits[at] = candidate
         }
-        return out
+        return hits
     }
 
     /** Numbers the sources in order of first use and builds the context block, within [maxChars]. */

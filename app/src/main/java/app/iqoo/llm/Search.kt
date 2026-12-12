@@ -160,7 +160,8 @@ object Search {
                 if (p.key.isNotBlank()) h[p.header.ifBlank { "Authorization" }] = p.key
                 h["Accept"] = "application/json"
                 val resp = Net.request(p.url.replace("{query}", Net.enc(q)), "GET", h)
-                val root: Any = try { JSONObject(resp.text) } catch (_: Exception) { JSONArray(resp.text) }
+                val text = resp.text
+                val root: Any = try { JSONObject(text) } catch (_: Exception) { JSONArray(text) }
                 collect(root, hits)
             }
         }
@@ -185,15 +186,14 @@ object Search {
         var cur = -1   // index of the result a following snippet belongs to; -1 after an ad
         for (m in anchor.findAll(page)) {
             val attrs = m.groupValues[1]
-            val inner = Html.toText(m.groupValues[2])
             if (attrs.contains("result__a")) {
                 val link = href.find(attrs)?.groupValues?.get(1)?.let { cleanDdgUrl(Html.decode(it)) }
                 if (link == null || link.contains("duckduckgo.com/y.js")) { cur = -1; continue }   // ads and odd entries
-                titles.add(inner to link)
+                titles.add(Html.toText(m.groupValues[2]) to link)
                 snippets.add("")
                 cur = titles.lastIndex
             } else if (attrs.contains("result__snippet")) {
-                if (cur >= 0 && snippets[cur].isEmpty()) snippets[cur] = inner
+                if (cur >= 0 && snippets[cur].isEmpty()) snippets[cur] = Html.toText(m.groupValues[2])
             }
         }
         return titles.mapIndexed { i, t -> Hit(t.first, t.second, snippets[i]) }

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.AtomicFile
 import android.util.JsonReader
+import android.util.JsonWriter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -52,6 +53,7 @@ class AppStore(private val ctx: Context) {
     val modelsDir = File(root, "models").apply { mkdirs() }
     private val chatsDir = File(root, "chats").apply { mkdirs() }
     private val settingsFile = AtomicFile(File(root, "settings.json"))
+    private var savedSettings: Settings? = null
 
     // ---- settings ----
     fun loadSettings(): Settings {
@@ -100,11 +102,12 @@ class AppStore(private val ctx: Context) {
                     map.keys().asSequence().associateWith { map.getString(it) }
                 } ?: d.projectors,
             )
-        } catch (_: Exception) { d }
+        } catch (_: Exception) { d }.also { savedSettings = it }
     }
 
     @Synchronized
     fun saveSettings(s: Settings) {
+        if (s == savedSettings) return
         val j = JSONObject()
             .put("backend", s.backend.name).put("npuSessions", s.npuSessions)
             .put("npuPowerProfile", s.npuPowerProfile.name)
@@ -130,12 +133,27 @@ class AppStore(private val ctx: Context) {
         try {
             stream.write(j.toString().toByteArray())
             settingsFile.finishWrite(stream)
+            savedSettings = s
         } catch (_: Exception) {
             settingsFile.failWrite(stream)
         }
     }
 
     // ---- models ----
+    private data class Metadata(val modified: Long, val bytes: Long, val info: ModelInfo)
+    private val metadata = LinkedHashMap<File, Metadata>(16, 0.75f, true)
+
+    /** Parse at most one GGUF header at a time, off the UI thread. Cache no tensors or file handles. */
+    fun modelInfo(file: File): ModelInfo? = synchronized(metadata) {
+        val modified = file.lastModified()
+        val bytes = file.length()
+        metadata[file]?.let { if (it.modified == modified && it.bytes == bytes) return it.info }
+        val info = Llm.ggufInfo(file.absolutePath) ?: return null
+        metadata[file] = Metadata(modified, bytes, info)
+        if (metadata.size > 16) metadata.remove(metadata.keys.first())
+        info
+    }
+
     private val shard = Regex("(.*)-(\\d{5})-of-(\\d{5})\\.gguf", RegexOption.IGNORE_CASE)
 
     fun listModels(): List<File> {
@@ -188,13 +206,19 @@ class AppStore(private val ctx: Context) {
                         error("That file is not a GGUF file.")
                     o.write(magic)
                     var total = 4L
+                    var lastUpdate = 0L
                     while (true) {
                         val n = i.read(buf)
                         if (n < 0) break
                         o.write(buf, 0, n)
                         total += n
-                        onProgress(total)
+                        val now = System.nanoTime()
+                        if (now - lastUpdate >= 200_000_000L) {
+                            onProgress(total)
+                            lastUpdate = now
+                        }
                     }
+                    onProgress(total)
                 }
             }
             if (!tmp.renameTo(dest)) error("Could not save the model.")
@@ -227,30 +251,64 @@ class AppStore(private val ctx: Context) {
         }.sortedByDescending { it.updated }
 
     fun loadChat(id: String): List<Msg> = try {
-        val a = JSONObject(AtomicFile(File(chatsDir, "$id.json")).readFully().toString(Charsets.UTF_8))
-            .getJSONArray("messages")
-        List(a.length()) { i ->
-            val m = a.getJSONObject(i)
-            val role = m.getString("r")
-            val content = m.getString("c")
-            val extra = m.optString("x", "")
-            if (role == "assistant" && !m.has("t")) {
-                ReplyStream().apply { add(content); finish() }.message(extra)
-            } else Msg(role, content, extra, m.optString("t", ""), image = m.optString("i", ""))
+        val file = AtomicFile(File(chatsDir, "$id.json"))
+        JsonReader(file.openRead().reader(Charsets.UTF_8)).use { reader ->
+            reader.beginObject()
+            val messages = ArrayList<Msg>()
+            while (reader.hasNext()) {
+                if (reader.nextName() != "messages") {
+                    reader.skipValue()
+                    continue
+                }
+                reader.beginArray()
+                while (reader.hasNext()) messages.add(readMessage(reader))
+                reader.endArray()
+            }
+            reader.endObject()
+            messages
         }
     } catch (_: Exception) { emptyList() }
 
+    private fun readMessage(reader: JsonReader): Msg {
+        var role = ""
+        var content = ""
+        var extra = ""
+        var reasoning: String? = null
+        var image = ""
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "r" -> role = reader.nextString()
+                "c" -> content = reader.nextString()
+                "x" -> extra = reader.nextString()
+                "t" -> reasoning = reader.nextString()
+                "i" -> image = reader.nextString()
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        if (role == "assistant" && reasoning == null) {
+            return ReplyStream().apply { add(content); finish() }.message(extra)
+        }
+        return Msg(role, content, extra, reasoning.orEmpty(), image = image)
+    }
+
+    /** Stream a single atomic JSON file. No second copy of the complete transcript in RAM. */
     fun saveChat(id: String, messages: List<Msg>) {
         if (messages.isEmpty()) return
         val title = messages.firstOrNull { it.role == "user" }?.content?.trim()?.lineSequence()?.firstOrNull()?.take(48) ?: "Chat"
-        val arr = JSONArray()
-        messages.forEach { arr.put(JSONObject().put("r", it.role).put("c", it.content).put("x", it.extra)
-            .put("t", it.reasoning).put("i", it.image)) }
-        val j = JSONObject().put("id", id).put("title", title).put("updated", System.currentTimeMillis()).put("messages", arr)
         val file = AtomicFile(File(chatsDir, "$id.json"))
         val output = try { file.startWrite() } catch (_: Exception) { return }
         try {
-            output.write(j.toString().toByteArray(Charsets.UTF_8))
+            val writer = JsonWriter(output.bufferedWriter(Charsets.UTF_8))
+            writer.beginObject().name("id").value(id).name("title").value(title)
+                .name("updated").value(System.currentTimeMillis()).name("messages").beginArray()
+            for (m in messages) {
+                writer.beginObject().name("r").value(m.role).name("c").value(m.content)
+                    .name("x").value(m.extra).name("t").value(m.reasoning).name("i").value(m.image).endObject()
+            }
+            writer.endArray().endObject()
+            writer.flush()
             file.finishWrite(output)
         } catch (_: Exception) {
             file.failWrite(output)

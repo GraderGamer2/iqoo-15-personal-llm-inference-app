@@ -14,8 +14,8 @@ android {
         applicationId = "app.iqoo.llm"
         minSdk = 36                       // iQOO 15 ships Android 16
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.5.2"
+        versionCode = 10
+        versionName = "0.5.3"
         ndk { abiFilters += "arm64-v8a" }  // the phone's only ABI
     }
 
@@ -74,6 +74,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.ui:ui:1.13.0")

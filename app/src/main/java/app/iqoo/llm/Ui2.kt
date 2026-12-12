@@ -21,7 +21,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
@@ -47,6 +46,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -186,7 +186,7 @@ private fun EntryCard(repo: String, e: HfEntry) {
     val dir = Engine.store.modelsDir
     val dl = Downloads.items.firstOrNull { it.key == key }
     val onDisk = remember(Downloads.version, e) { e.onDisk(dir) }
-    val partial = remember(Downloads.version, e) { e.canResume(repo, dir) }
+    val partial = remember(Downloads.version, e) { !onDisk && e.canResume(repo, dir) }
     val gb = e.size / 1_073_741_824.0
     val fit = when {
         Engine.totalRamGb <= 0 -> ""
@@ -295,20 +295,24 @@ private fun downloadSize(bytes: Long): String = when {
 @Composable
 fun DocsScreen(go: (Screen) -> Unit) {
     var confirm by remember { mutableStateOf<String?>(null) }
-    val list = remember(Engine.docsVersion) { Engine.docs.list() }
+    val list by produceState<List<DocMeta>?>(null, Engine.docsVersion) {
+        value = runInterruptible(Dispatchers.IO) { Engine.docs.list() }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> Engine.importDocs(uris) }
     Scaffold(topBar = {
         TopAppBar(title = { Text("Documents") },
             navigationIcon = { IconButton({ go(Screen.Chat) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
     }) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-            Button({ picker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) { Text("Add documents") }
-            if (Engine.docsStatus.isNotEmpty()) Text(Engine.docsStatus, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
-            Hint("PDF, Word, PowerPoint, Excel, web pages, and plain text or code files. Scanned PDFs and pictures need OCR, which is not available yet. " +
-                "Turn on Docs in the chat and the app finds the passages that match your question. Enabled documents are searched.")
-            Spacer(Modifier.height(12.dp))
-            if (list.isEmpty()) Text("No documents yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            list.forEach { d ->
+        LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
+            item("doc-actions") {
+                Button({ picker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) { Text("Add documents") }
+                if (Engine.docsStatus.isNotEmpty()) Text(Engine.docsStatus, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+                Hint("PDF, Word, PowerPoint, Excel, web pages, and plain text or code files. For scans, attach a page image to a vision model. " +
+                    "Turn on Docs in the chat and the app finds the passages that match your question. Enabled documents are searched.")
+                Spacer(Modifier.height(12.dp))
+                if (list?.isEmpty() == true) Text("No documents yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            items(list.orEmpty(), key = { it.id }) { d ->
                 Surface(Modifier.fillMaxWidth().padding(bottom = 8.dp), shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer) {
                     Column(Modifier.padding(16.dp)) {

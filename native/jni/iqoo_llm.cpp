@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "llama-model.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "gguf.h"
 #include "chat.h"
 #include "log.h"
@@ -37,6 +39,8 @@ struct State {
     llama_context *          ctx   = nullptr;
     const llama_vocab *      vocab = nullptr;
     llama_batch_ext *        batch = nullptr;
+    ggml_threadpool_t        pool = nullptr;
+    decltype(&ggml_threadpool_free) freePool = nullptr;
     common_chat_templates_ptr tmpls;
     VisionContext vision{nullptr, mtmd_free};
     std::string projectorPath;
@@ -47,8 +51,8 @@ struct State {
     std::string thinkingStart;
     std::vector<std::string> thinkingEnds;
     bool harmony = false;
-    std::string countedPrompt;
-    llama_tokens countedTokens;
+    std::string preparedPrompt;
+    llama_tokens preparedTokens;
     std::vector<llama_token> cache;  // tokens currently held in the KV cache (sequence 0)
     int nBatch = 512;
     int nCtx   = 0;
@@ -130,6 +134,28 @@ Sampler textSampler() {
     return chain;
 }
 
+// Without an attached pool GGML creates disposable pthreads for each CPU graph,
+// including CPU work in otherwise offloaded models. Use the same pool for both
+// prefill and decode. Zero polling makes workers sleep as soon as a graph ends.
+void attachCpuWorkers(int threads) {
+    auto * dev = findDevice(0);
+    if (!dev || threads < 1 || threads > GGML_MAX_N_THREADS) return;
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    auto create = reinterpret_cast<decltype(&ggml_threadpool_new)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new"));
+    auto destroy = reinterpret_cast<decltype(&ggml_threadpool_free)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free"));
+    if (!create || !destroy || !ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool")) return;
+    auto params = ggml_threadpool_params_default(threads);
+    params.poll = 0;
+    params.paused = true;
+    if (auto * pool = create(&params)) {
+        g.pool = pool;
+        g.freePool = destroy;
+        llama_attach_threadpool(g.ctx, pool, nullptr);
+    }
+}
+
 void unloadAll() {
     if (g.batch) { llama_batch_ext_free(g.batch); g.batch = nullptr; }
     g.tmpls.reset();
@@ -142,9 +168,10 @@ void unloadAll() {
     g.thinkingStart.clear();
     g.thinkingEnds.clear();
     g.harmony = false;
-    g.countedPrompt.clear();
-    g.countedTokens.clear();
+    g.preparedPrompt.clear();
+    g.preparedTokens.clear();
     if (g.ctx)   { llama_free(g.ctx);            g.ctx   = nullptr; }
+    if (g.pool)  { g.freePool(g.pool); g.pool = nullptr; g.freePool = nullptr; }
     if (g.model) { llama_model_free(g.model);    g.model = nullptr; }
     g.vocab = nullptr;
     g.cache.clear();
@@ -233,8 +260,8 @@ int evalImagePrompt(const mtmd_input_chunks * chunks, llama_pos & position) {
 void clearContext() {
     if (g.ctx) llama_memory_clear(llama_get_memory(g.ctx), false);
     g.cache.clear();
-    g.countedPrompt.clear();
-    g.countedTokens.clear();
+    g.preparedPrompt.clear();
+    g.preparedTokens.clear();
     g.ctxUsed = g.reusedTokens = 0;
 }
 
@@ -491,6 +518,7 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeLoad(
     g.htpSessions = wanted;
     g.batch  = llama_batch_ext_init(g.ctx);
     if (!g.batch) { unloadAll(); return -2; }
+    attachCpuWorkers(nThreads);
     llama_set_abort_callback(g.ctx, abortCb, nullptr);
     try { g.tmpls = common_chat_templates_init(g.model, ""); } catch (...) { g.tmpls.reset(); }
     return work.idle() ? 0 : -12;
@@ -504,12 +532,6 @@ JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeStop(JNIEnv *, jobject, jbool
 
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeContextSize(JNIEnv *, jobject) { return g.nCtx; }
 
-JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeReset(JNIEnv *, jobject) {
-    if (g.ctx) llama_memory_clear(llama_get_memory(g.ctx), false);
-    g.cache.clear();
-    g.ctxUsed = 0;
-}
-
 JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeSetSampling(
         JNIEnv *, jobject, jfloat temp, jint topK, jfloat topP, jfloat minP,
         jfloat repeat, jint repeatLastN, jint seed) {
@@ -520,31 +542,41 @@ JNIEXPORT void JNICALL Java_app_iqoo_llm_Llm_nativeSetSampling(
 
 // ---- helpers for the app ----------------------------------------------------
 
-// Returns the prompt, its assistant prefix, and the template's reasoning delimiters.
-JNIEXPORT jobjectArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
-        JNIEnv * env, jobject, jobjectArray roles, jobjectArray contents, jboolean thinking) {
-    if (!g.tmpls) return nullptr;
+// The single inference worker prepares and consumes one prompt at a time.
+// Keep the formatted UTF-8 and tokens here. Only the count and delimiters cross back.
+JNIEXPORT jobjectArray JNICALL Java_app_iqoo_llm_Llm_nativePrepare(
+        JNIEnv * env, jobject, jbyteArray system, jobjectArray turns, jint first,
+        jbyteArray last, jboolean thinking) {
+    g.preparedPrompt.clear();
+    g.preparedTokens.clear();
+    if (!g.tmpls || !g.vocab) return nullptr;
     try {
+        const jsize n = env->GetArrayLength(turns);
+        if (first < 0 || first > n || first % 2 || n % 2) return nullptr;
         common_chat_templates_inputs in;
         in.use_jinja = true;
         in.add_generation_prompt = true;
         in.enable_thinking = thinking;
         in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-        const jsize n = env->GetArrayLength(roles);
-        for (jsize i = 0; i < n; i++) {
-            jbyteArray r = (jbyteArray) env->GetObjectArrayElement(roles, i);
-            jbyteArray c = (jbyteArray) env->GetObjectArrayElement(contents, i);
-            common_chat_msg m;
-            m.role    = toStr(env, r);
-            m.content = toStr(env, c);
-            in.messages.push_back(std::move(m));
-            env->DeleteLocalRef(r);
-            env->DeleteLocalRef(c);
+        in.messages.reserve(n - first + 2);
+        auto add = [&](const char * role, jbyteArray bytes) {
+            auto & msg = in.messages.emplace_back();
+            msg.role = role;
+            msg.content = toStr(env, bytes);
+        };
+        if (system) add("system", system);
+        for (jsize i = first; i < n; ++i) {
+            auto bytes = static_cast<jbyteArray>(env->GetObjectArrayElement(turns, i));
+            if (!bytes) return nullptr;
+            add(i % 2 == 0 ? "user" : "assistant", bytes);
+            env->DeleteLocalRef(bytes);
         }
+        add("user", last);
         const auto out = common_chat_templates_apply(g.tmpls.get(), in);
         updateReasoningFormat(out);
-
-        std::vector<std::string> fields = {out.prompt.str(), g.assistantPrefix, g.thinkingStart};
+        auto prompt = out.prompt.str();
+        auto tokens = tokenize(prompt, addPromptBos(prompt));
+        std::vector<std::string> fields = {std::to_string(tokens.size()), g.assistantPrefix, g.thinkingStart};
         fields.insert(fields.end(), g.thinkingEnds.begin(), g.thinkingEnds.end());
         jclass bytes = env->FindClass("[B");
         if (!bytes) return nullptr;
@@ -557,17 +589,12 @@ JNIEXPORT jobjectArray JNICALL Java_app_iqoo_llm_Llm_nativeApplyTemplate(
             env->SetObjectArrayElement(result, (jsize) i, field);
             env->DeleteLocalRef(field);
         }
+        g.preparedPrompt = std::move(prompt);
+        g.preparedTokens = std::move(tokens);
         return result;
     } catch (const std::exception &) {
         return nullptr;
     }
-}
-
-JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeCountTokens(JNIEnv * env, jobject, jbyteArray text) {
-    if (!g.vocab) return -1;
-    g.countedPrompt = toStr(env, text);
-    g.countedTokens = tokenize(g.countedPrompt, addPromptBos(g.countedPrompt));
-    return (jint) g.countedTokens.size();
 }
 
 JNIEXPORT jboolean JNICALL Java_app_iqoo_llm_Llm_nativeLoadProjector(
@@ -676,23 +703,23 @@ JNIEXPORT jfloatArray JNICALL Java_app_iqoo_llm_Llm_nativeBenchmark(JNIEnv * env
 }
 
 // ---- generation ---------------------------------------------------------------
-// prompt: full, already-templated conversation. The KV cache is reused for any shared prefix.
+// Consume the last prepared prompt. The KV cache is reused for any shared prefix.
 // sink:   object with `boolean onToken(byte[] utf8, int length)`; return false to stop.
 // 0 = model stop, 1 = reply limit, 2 = context limit.
 // -1 not loaded, -5 prompt too long, -6 stopped, -7 decode failure, -8 callback failure, -10 image failure.
 JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
-        JNIEnv * env, jobject, jbyteArray promptBytes, jint maxReply, jint maxReasoning, jobject sink,
+        JNIEnv * env, jobject, jint maxReply, jint maxReasoning, jobject sink,
         jbyteArray pixels, jint width, jint height, jint powerProfile) try {
     if (!g.ctx || !g.model || !g.batch) return -1;
     g.promptTokens = g.promptTps = g.genTokens = g.genTps = 0;
     g.reusedTokens = 0;
     if (g_stop.load()) return -6;
 
-    const std::string prompt = toStr(env, promptBytes);
-    const bool addSpecial = addPromptBos(prompt);
-    const auto toks = prompt == g.countedPrompt ? std::move(g.countedTokens) : tokenize(prompt, addSpecial);
-    g.countedPrompt.clear();
-    g.countedTokens.clear();
+    std::string prompt;
+    llama_tokens toks;
+    prompt.swap(g.preparedPrompt);
+    toks.swap(g.preparedTokens);
+    if (toks.empty()) return -5;
     const bool hasImage = pixels != nullptr;
     int nPrompt = (int) toks.size();
     std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks{nullptr, mtmd_input_chunks_free};
@@ -708,7 +735,7 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         mtmd_input_text input{};
         input.text = prompt.c_str();
         input.text_len = prompt.size();
-        input.add_special = addSpecial;
+        input.add_special = addPromptBos(prompt);
         input.parse_special = true;
         const mtmd_bitmap * images[] = {bitmap.get()};
         if (mtmd_tokenize(g.vision.get(), chunks.get(), &input, images, 1) != 0) return -10;
@@ -847,7 +874,8 @@ JNIEXPORT jint JNICALL Java_app_iqoo_llm_Llm_nativeGenerate(
         if (!piece.empty()) {
             if (!control && !thinkingState(before) && !thinkingState(after)) visible++;
             pending += piece;
-            if (pending.size() >= 1024 || nowUs() - lastFlush >= 24000) {
+            // Publish the first piece immediately, then batch small JNI callbacks.
+            if (pending.size() >= 1024 || control || lastFlush == 0 || nowUs() - lastFlush >= 60000) {
                 const int sent = flush();
                 if (sent <= 0) return sent == 0 ? -6 : sent;
             }

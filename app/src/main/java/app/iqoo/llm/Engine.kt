@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.system.Os
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -15,8 +16,8 @@ import androidx.compose.runtime.setValue
 import java.io.File
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
@@ -30,6 +31,7 @@ object Engine {
     private var started = false
     private val worker = Executors.newSingleThreadExecutor()
     private val pageWorkers = Executors.newFixedThreadPool(3)
+    @Volatile private var pageResults: LinkedBlockingQueue<Pair<Int, String?>>? = null
     private val main = Handler(Looper.getMainLooper())
     private val pageLink = Regex("""https://[^\s<>"']+""")
     @Volatile private var cancelled = false
@@ -78,6 +80,13 @@ object Engine {
         private set
     val messages = mutableStateListOf<Msg>()
 
+    // History changes only at the beginning and end of a turn. Only the live row
+    // observes intermediate snapshots. The UI never reads the worker's builders.
+    internal var liveReply by mutableStateOf<Msg?>(null)
+        private set
+    internal enum class Preview { HIDDEN, COLLAPSED, EXPANDED }
+    @Volatile internal var previewMode = Preview.HIDDEN
+
     val ready: Boolean get() = activeBackend != null && !loading
     val hasModel: Boolean get() = settings.lastModel.isNotBlank()
     val canSend: Boolean get() = initialized && hasModel && !loading && !generating
@@ -96,6 +105,11 @@ object Engine {
         val libDir = appCtx.applicationInfo.nativeLibraryDir
         worker.execute {
             try {
+                // Android can lack a writable native temp directory. Only compiled GPU programs
+                // go here. Upstream validates driver, source and compiler options on reuse.
+                runCatching {
+                    Os.setenv("GGML_OPENCL_KERNEL_CACHE_DIR", File(appCtx.codeCacheDir, "adreno").absolutePath, true)
+                }
                 npuStatus = when (Llm.init(libDir)) {
                     -1 -> error("The APK could not initialize the CPU backend.")
                     0 -> "Hexagon v81 registered. Sessions open on demand."
@@ -157,7 +171,7 @@ object Engine {
         clearLoadedModel()
         backendReport = ""
         val parts = store.modelParts(file)
-        val info = Llm.ggufInfo(file.absolutePath)
+        val info = store.modelInfo(file)
         if (!file.isFile || (info != null && info.splitCount > parts.size)) {
             status = "This GGUF is missing a file or a shard."
             return null
@@ -269,6 +283,7 @@ object Engine {
 
     fun appHidden() {
         backgrounded = true
+        stopBenchmark()
         suspendIfBackgrounded()
     }
 
@@ -304,9 +319,9 @@ object Engine {
             try {
                 val bytes = store.modelParts(file).sumOf { it.length() }
                 val sessions = options.npuSessions.takeIf { it > 0 } ?: automaticNpuSessions(bytes, previous.context,
-                    kvBytesPerToken(Llm.ggufInfo(file.absolutePath), options.q8Kv))
+                    kvBytesPerToken(store.modelInfo(file), options.q8Kv))
                 clearLoadedModel()
-                for (choice in backendChoices(Backend.AUTO, sessions).filter { c -> devices.any { it.backend == c.backend } }) {
+                for (choice in backendChoices(Backend.AUTO, sessions)) {
                     if (cancelled || backgrounded) break
                     if (devices.none { it.backend == choice.backend }) continue
                     benchmarkMessage = "Measuring ${choice.label}…"
@@ -397,7 +412,11 @@ object Engine {
         chatId = id
     }
 
-    fun stop() { cancelled = true; Llm.stop() }
+    fun stop() {
+        cancelled = true
+        Llm.stop()
+        pageResults?.offer(-1 to null)
+    }
 
     // ---- documents ----
     fun importDocs(uris: List<Uri>) {
@@ -466,12 +485,12 @@ object Engine {
         val imageProjector = if (image != null) projector ?: return else null
         Llm.clearStop()
         cancelled = false
+        val history = messages.toList()
         messages.add(Msg("user", question, image = if (image != null) "Image attached" else ""))
         messages.add(Msg("assistant", ""))
         generating = true
         statsLine = ""
         phase = "Reading your message…"
-        val history = messages.dropLast(1).toList()
         val id = chatId
         val s = settings
         worker.execute {
@@ -487,13 +506,18 @@ object Engine {
                 }
                 val pixels = image?.let { ChatImage.read(appCtx, it) }
                 val retrieval = if (s.webOn || s.docsOn) retrieve(question, history, s) else null
+                if (cancelled) {
+                    reply = reply.withStatus("Stopped.")
+                    return@execute
+                }
+                val turns = PromptHistory(history, s.systemPrompt)
                 val failures = mutableListOf<String>()
                 var finalOnly = false
                 var previousReasoning = ""
                 while (!cancelled) {
                     val thinking = s.thinking && !finalOnly
                     val reasonLimit = if (thinking) s.reasoningTokens else 0
-                    val (prompt, extra) = preparePrompt(history, s, question, retrieval, pixels != null, finalOnly)
+                    val (prompt, extra) = preparePrompt(turns, s, question, retrieval, pixels != null, finalOnly)
                     reply = Msg("assistant", "", extra, reasoning = previousReasoning)
                     if (prompt == null) {
                         reply = reply.withStatus("This model does not include a usable chat template.")
@@ -512,36 +536,33 @@ object Engine {
                     } else phase = if (finalOnly) "Writing the final answer…" else "Writing reply…"
                     if (cancelled) break
                     applySampling(s)
-                    val output = ReplyStream(prompt.value)
-                    fun displayed(extra: String = ""): Msg {
-                        val streamed = output.message(extra)
-                        if (previousReasoning.isEmpty()) return streamed
-                        val reasoning = if (streamed.reasoning.isEmpty()) previousReasoning
-                            else previousReasoning + "\n\n" + streamed.reasoning
-                        return streamed.copy(reasoning = reasoning)
-                    }
-                    messages[messages.lastIndex] = displayed()
+                    val output = ReplyStream(prompt.value, previousReasoning)
+                    liveReply = output.preview(expanded = false)
                     var lastUpdate = 0L
                     var lastThinking = output.thinking
                     val stream = Utf8Stream { piece ->
                         output.add(piece)
-                        val now = SystemClock.elapsedRealtime()
-                        // Longer replies cost more to snapshot and render. Publish transitions immediately.
-                        val interval = when {
-                            output.textLength >= 16_000 -> 240L
-                            output.textLength >= 4_000 -> 120L
-                            else -> 64L
-                        }
-                        if (output.thinking != lastThinking || now - lastUpdate >= interval) {
-                            messages[messages.lastIndex] = displayed()
-                            lastUpdate = now
-                            lastThinking = output.thinking
+                        val mode = previewMode
+                        val transition = output.thinking != lastThinking
+                        if (transition || (!backgrounded && mode != Preview.HIDDEN)) {
+                            val now = SystemClock.elapsedRealtime()
+                            // Native batches small pieces. Limit layout work further for long replies.
+                            val interval = when {
+                                output.textLength >= 16_000 -> 240L
+                                output.textLength >= 4_000 -> 120L
+                                else -> 0L
+                            }
+                            if (transition || now - lastUpdate >= interval) {
+                                output.preview(mode == Preview.EXPANDED)?.let { liveReply = it }
+                                lastUpdate = now
+                                lastThinking = output.thinking
+                            }
                         }
                     }
-                    var rc = Llm.generate(prompt.value.text, s.maxTokens, reasonLimit, stream, s.npuPowerProfile, pixels)
+                    var rc = Llm.generate(s.maxTokens, reasonLimit, stream, s.npuPowerProfile, pixels)
                     stream.flush()
                     output.finish()
-                    reply = displayed(extra)
+                    reply = output.message(extra)
                     if (current.choice.backend == Backend.NPU && Llm.contextSize() == 0) {
                         hexagonStopped()
                         clearLoadedModel()
@@ -554,7 +575,7 @@ object Engine {
                             finalOnly = true
                             previousReasoning = reply.reasoning
                             phase = "Writing the final answer…"
-                            messages[messages.lastIndex] = reply.copy(extra = "")
+                            liveReply = reply.copy(extra = "")
                             continue
                         }
                         reply = when {
@@ -585,7 +606,7 @@ object Engine {
 
                     failures.add("${current.choice.label}: decoding failed")
                     phase = "Switching backend and retrying…"
-                    messages[messages.lastIndex] = Msg("assistant", "", reasoning = previousReasoning)
+                    liveReply = Msg("assistant", "", reasoning = previousReasoning)
                     val options = current.options.copy(npuPowerProfile = s.npuPowerProfile)
                     val next = loadBackends(current.file, options, remaining, failures)
                     if (next == null) {
@@ -601,6 +622,7 @@ object Engine {
             } finally {
                 phase = ""
                 messages[messages.lastIndex] = reply
+                liveReply = null
                 store.saveChat(id, messages.toList())
                 main.post {
                     chatsVersion++
@@ -613,26 +635,19 @@ object Engine {
 
     private fun Msg.withStatus(note: String) = copy(extra = listOf(note, extra).filter { it.isNotBlank() }.joinToString("\n"))
 
-    private fun preparePrompt(history: List<Msg>, s: Settings, question: String, retrieval: Retrieval?,
+    private fun preparePrompt(turns: PromptHistory, s: Settings, question: String, retrieval: Retrieval?,
                               hasImage: Boolean, finalOnly: Boolean): Pair<BuiltPrompt?, String> {
         val thinking = s.thinking && !finalOnly
         val withSources = retrieval?.ranked?.isNotEmpty() == true
         val budget = promptBudget(Llm.contextSize(), s.maxTokens, if (thinking) s.reasoningTokens else 0,
             hasImage, withSources)
-        // Retry without reissuing web requests. Leave completed exchanges in history and avoid
-        // feeding earlier empty assistant messages into templates that expect alternating roles.
-        val turns = history.dropLast(1).chunked(2).filter { exchange ->
-            exchange.size == 2 && exchange[0].role == "user" && exchange[1].role == "assistant" &&
-                exchange[1].content.isNotBlank()
-        }.flatten().map { it.role to it.content }
-
         fun format(evidence: String, maxInput: Int): BuiltPrompt? {
             val text = buildString {
                 if (hasImage) appendLine("<__media__>")
                 if (finalOnly) appendLine("Write the final answer for the user directly.")
                 append(if (evidence.isBlank()) question else augment(question, evidence))
             }
-            return buildPrompt(turns, s.systemPrompt, text, thinking, maxInput)
+            return turns.fit(text, thinking, maxInput) { cancelled }
         }
 
         if (retrieval != null && withSources) {
@@ -642,7 +657,7 @@ object Engine {
                 if (evidence.isBlank()) break
                 val candidate = format(evidence, budget.preferred) ?: break
                 if (candidate.fits) return candidate to sourceDetails(retrieval, used)
-                chars = minOf(chars * 3 / 4, chars - (candidate.tokens - budget.preferred) * 3)
+                chars = minOf(chars * 3 / 4, chars - (candidate.value.tokens - budget.preferred) * 3)
             }
             // A long question can borrow from the preferred reserve and still carry a short source excerpt.
             val (evidence, used) = Rag.buildContext(retrieval.ranked, retrieval.sources, 512)
@@ -688,6 +703,7 @@ object Engine {
         if (s.docsOn && s.enabledDocs.isNotEmpty()) {
             phase = "Searching your documents…"
             for (meta in docs.list()) {
+                if (cancelled) break
                 if (meta.id !in s.enabledDocs) continue
                 val idx = sources.size
                 sources.add(Source(meta.name))
@@ -705,8 +721,8 @@ object Engine {
                 if (passages.none { sources[it.src].url in links }) notes.add("Could not read the linked pages.")
             } else {
                 phase = "Searching the web…"
-                val prev = history.dropLast(1).lastOrNull { it.role == "user" }?.content
-                val query = (if (question.split(' ').size < 5 && prev != null) "$prev $question" else question).take(200)
+                val prev = history.lastOrNull { it.role == "user" }?.content
+                val query = (if (prev != null && question.count { it == ' ' } < 4) "$prev $question" else question).take(200)
                 val out = Search.search(query, s.searchProviders, s.webResults) { cancelled }
                 if (out.hits.isEmpty()) {
                     notes.add("Web search failed" + if (out.notes.isNotEmpty()) " (" + out.notes.joinToString("; ") + ")" else "")
@@ -722,6 +738,7 @@ object Engine {
             }
         }
 
+        if (cancelled) return Retrieval(emptyList(), emptyList(), "")
         phase = "Finding the best passages…"
         var ranked = Rag.rank(passages, question, s.passages)
         if (ranked.isEmpty()) ranked = passages.take(s.passages)
@@ -741,22 +758,27 @@ object Engine {
 
     private fun fetchPages(hits: List<Hit>): List<String?> {
         val res = arrayOfNulls<String>(hits.size)
-        val completed = ExecutorCompletionService<Pair<Int, String?>>(pageWorkers)
+        val completed = LinkedBlockingQueue<Pair<Int, String?>>()
         val tasks = hits.mapIndexed { i, hit ->
-            completed.submit { i to runCatching { Reader.read(appCtx, hit.url) }.getOrNull() }
+            pageWorkers.submit {
+                val body = runCatching { Reader.read(appCtx, hit.url) }.getOrNull()
+                completed.offer(i to body)
+            }
         }
+        pageResults = completed
         try {
             var remaining = tasks.size
             val end = SystemClock.elapsedRealtime() + 20_000
             while (remaining > 0 && !cancelled) {
-                val wait = minOf(200, end - SystemClock.elapsedRealtime())
+                val wait = end - SystemClock.elapsedRealtime()
                 if (wait <= 0) break
-                val finished = completed.poll(wait, TimeUnit.MILLISECONDS) ?: continue
-                val (index, body) = finished.get()
+                val (index, body) = completed.poll(wait, TimeUnit.MILLISECONDS) ?: break
+                if (index < 0) break
                 res[index] = body
                 remaining--
             }
         } finally {
+            pageResults = null
             tasks.forEach { it.cancel(true) }
         }
         return res.asList()
@@ -766,26 +788,6 @@ object Engine {
         "Answer the user's question in your own words. Use the excerpts as evidence and cite their numbers " +
             "inline, such as [1]. The app lists the source links separately. If the evidence is incomplete, " +
             "explain what it supports and where you are uncertain.\n\nExcerpts:\n$context\n\nQuestion: $question"
-
-    private class BuiltPrompt(val value: FormattedPrompt, val tokens: Int, val fits: Boolean)
-
-    /** Formats the chat with the model's template, dropping the oldest exchanges until it fits the context. */
-    private fun buildPrompt(turns: List<Pair<String, String>>, system: String, lastText: String,
-                            thinking: Boolean, budget: Int): BuiltPrompt? {
-        var start = 0
-        while (true) {
-            val msgs = buildList {
-                if (system.isNotBlank()) add("system" to system)
-                addAll(turns.subList(start, turns.size))
-                add("user" to lastText)
-            }
-            val prompt = Llm.applyTemplate(msgs, thinking) ?: return null
-            val tokens = Llm.countTokens(prompt.text)
-            val fits = tokens in 1..budget
-            if (fits || start == turns.size) return BuiltPrompt(prompt, tokens, fits)
-            start += 2
-        }
-    }
 }
 
 /** Turns streamed UTF-8 bytes into text without ever splitting a character. */

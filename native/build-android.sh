@@ -4,7 +4,7 @@ set -euo pipefail
 # Run in the pinned llama.cpp checkout, inside the Snapdragon toolchain image.
 ndk_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 arm_arch=armv8.7a+fp16+dotprod+i8mm
-arm_flags="-march=$arm_arch -fvectorize -ffp-model=precise -flto -D_GNU_SOURCE"
+arm_flags="-march=$arm_arch -fvectorize -ffp-model=precise -flto -ffunction-sections -fdata-sections -D_GNU_SOURCE"
 if "$ndk_bin/aarch64-linux-android34-clang" -mtune=oryon-1 -x c -fsyntax-only - </dev/null; then
     arm_flags+=" -mtune=oryon-1"
 fi
@@ -18,6 +18,10 @@ test "$(grep -c '^build_htp_skel(v' ggml/src/ggml-hexagon/CMakeLists.txt)" = 1
 
 cmake --preset arm64-android-snapdragon-release -B build \
     -DCMAKE_C_FLAGS="$arm_flags" -DCMAKE_CXX_FLAGS="$arm_flags" \
+    -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-Wl,--gc-sections,--icf=safe" \
+    -DCMAKE_MODULE_LINKER_FLAGS_RELEASE="-Wl,--gc-sections,--icf=safe" \
+    -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=OFF \
+    -DGGML_OPENCL_PROFILING=OFF -DGGML_OPENMP=OFF \
     -DANDROID_STL=c++_shared -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="$arm_arch" \
     -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_CPU_KLEIDIAI=ON \
     -DGGML_BACKEND_DL=ON \
@@ -42,7 +46,7 @@ done
 cp pkg/lib/libggml-htp-v81.so "$out/"
 
 ls -lh "$out"
-test "$("$ndk_bin/llvm-nm" -D --defined-only "$out/libiqoo_llm.so" | grep -c 'Java_app_iqoo_llm_Llm_native')" = 15
+test "$("$ndk_bin/llvm-nm" -D --defined-only "$out/libiqoo_llm.so" | grep -c 'Java_app_iqoo_llm_Llm_native')" = 13
 if "$ndk_bin/llvm-readelf" -d "$out/libiqoo_llm.so" "$out/libggml.so" |
         grep -Eq '\[lib(OpenCL|cdsprpc|log)\.so\]'; then
     echo "The bridge or backend loader depends on an optional driver or liblog." >&2

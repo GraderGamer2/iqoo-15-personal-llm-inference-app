@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -124,12 +125,15 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
     val listState = key(chatId) { rememberLazyListState() }
     val scope = rememberCoroutineScope()
     val active = Engine.activeBackend
+    val hasProjector = remember(Engine.settings.lastModel, Engine.settings.projectors) { Engine.projector != null }
     var following by rememberSaveable(chatId) { mutableStateOf(true) }
     var expandedReasoning by rememberSaveable(chatId) { mutableStateOf(intArrayOf()) }
+    val liveReasoning by remember { derivedStateOf { Engine.liveReply?.hasReasoning == true } }
     val reasoningTarget by remember(chatId) {
         derivedStateOf {
-            expandedReasoning.lastOrNull { msgs.getOrNull(it)?.hasReasoning == true }
-                ?: msgs.indexOfLast { it.hasReasoning }
+            val liveIndex = if (liveReasoning) msgs.lastIndex else -1
+            expandedReasoning.lastOrNull { it == liveIndex || msgs.getOrNull(it)?.hasReasoning == true }
+                ?: if (liveIndex >= 0) liveIndex else msgs.indexOfLast { it.hasReasoning }
         }
     }
     val canJumpToLatest by remember(listState) { derivedStateOf { listState.canScrollForward } }
@@ -211,13 +215,13 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                         PlainChip("Think", Engine.settings.thinking) {
                             Engine.set { it.copy(thinking = !it.thinking) }; Engine.persistSettings()
                         }
-                        if (Engine.canSend && Engine.projector != null) {
+                        if (Engine.canSend && hasProjector) {
                             PlainChip("Image", image != null) { imagePicker.launch(arrayOf("image/*")) }
                         }
                     }
                     if (image != null) {
                         Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (Engine.projector == null) "The selected model needs an image projector." else "Image attached",
+                            Text(if (!hasProjector) "The selected model needs an image projector." else "Image attached",
                                 Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                             TextButton({ setImage(null) }) { Text("Remove") }
                         }
@@ -242,7 +246,7 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                                     setInput("")
                                     setImage(null)
                                 },
-                                enabled = Engine.canSend && input.isNotBlank() && (image == null || Engine.projector != null),
+                                enabled = Engine.canSend && input.isNotBlank() && (image == null || hasProjector),
                             ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
                         }
                     }
@@ -279,7 +283,14 @@ private fun ChatScreen(go: (Screen) -> Unit, input: String, setInput: (String) -
                             }
                         } else Modifier
                         val expanded = i in expandedReasoning
-                        Bubble(msgs[i], last, expanded, trackHeight) {
+                        val message = if (last && Engine.generating) {
+                            DisposableEffect(chatId, i, expanded) {
+                                Engine.previewMode = if (expanded) Engine.Preview.EXPANDED else Engine.Preview.COLLAPSED
+                                onDispose { Engine.previewMode = Engine.Preview.HIDDEN }
+                            }
+                            Engine.liveReply ?: msgs[i]
+                        } else msgs[i]
+                        Bubble(message, last, expanded, trackHeight) {
                             if (expanded) expandedReasoning = expandedReasoning.filter { it != i }.toIntArray()
                             else {
                                 following = false
@@ -535,7 +546,7 @@ private fun ModelCard(file: File, current: Boolean, confirming: Boolean, busy: B
     val details by produceState<Pair<Long, ModelInfo?>?>(null, file.absolutePath, file.lastModified(), initialized) {
         value = withContext(Dispatchers.IO) {
             val size = Engine.store.modelParts(file).sumOf { it.length() }
-            size to if (initialized) Llm.ggufInfo(file.absolutePath) else null
+            size to if (initialized) Engine.store.modelInfo(file) else null
         }
     }
     val info = details?.second

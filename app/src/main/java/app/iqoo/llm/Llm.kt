@@ -18,7 +18,7 @@ data class Device(val backend: Backend, val name: String, val description: Strin
 data class ModelInfo(val name: String, val architecture: String, val context: Long, val kvBytesPerToken: Long,
                      val splitCount: Int)
 
-data class FormattedPrompt(val text: String, val assistantPrefix: String, val thinkingStart: String,
+data class FormattedPrompt(val tokens: Int, val assistantPrefix: String, val thinkingStart: String,
                            val thinkingEnds: List<String>)
 
 data class Stats(
@@ -44,16 +44,15 @@ object Llm {
     private external fun nativeUnload()
     private external fun nativeStop(stop: Boolean)
     private external fun nativeContextSize(): Int
-    private external fun nativeReset()
     private external fun nativeSetSampling(temp: Float, topK: Int, topP: Float, minP: Float,
                                            repeat: Float, repeatLastN: Int, seed: Int)
-    private external fun nativeApplyTemplate(roles: Array<ByteArray>, contents: Array<ByteArray>, thinking: Boolean): Array<ByteArray>?
-    private external fun nativeCountTokens(text: ByteArray): Int
+    private external fun nativePrepare(system: ByteArray?, turns: Array<ByteArray>, first: Int,
+                                       last: ByteArray, thinking: Boolean): Array<ByteArray>?
     private external fun nativeGgufInfo(path: ByteArray): ByteArray?
     private external fun nativeStats(): FloatArray
     private external fun nativeBenchmark(npuPowerProfile: Int): FloatArray?
     private external fun nativeLoadProjector(path: ByteArray, threads: Int): Boolean
-    private external fun nativeGenerate(prompt: ByteArray, maxReply: Int, maxReasoning: Int, sink: TokenSink,
+    private external fun nativeGenerate(maxReply: Int, maxReasoning: Int, sink: TokenSink,
                                         pixels: ByteArray?, width: Int, height: Int, npuPowerProfile: Int): Int
 
     // ---- API ----
@@ -77,22 +76,17 @@ object Llm {
     fun stop() = nativeStop(true)
     fun clearStop() = nativeStop(false)
     fun contextSize() = nativeContextSize()
-    fun resetContext() = nativeReset()
 
     fun setSampling(temp: Float, topK: Int, topP: Float, minP: Float, repeat: Float, repeatLastN: Int, seed: Int = -1) =
         nativeSetSampling(temp, topK, topP, minP, repeat, repeatLastN, seed)
 
-    /** Formats chat messages with the model's own template. Null if the model has no usable template. */
-    fun applyTemplate(messages: List<Pair<String, String>>, thinking: Boolean): FormattedPrompt? {
-        val out = nativeApplyTemplate(
-            Array(messages.size) { messages[it].first.toByteArray() },
-            Array(messages.size) { messages[it].second.toByteArray() },
-            thinking,
-        ) ?: return null
-        return FormattedPrompt(String(out[0]), String(out[1]), String(out[2]), out.drop(3).map { String(it) })
+    /** A successful call stages the exact rendered prompt and tokens for the next generate call. */
+    internal fun prepare(system: ByteArray?, turns: Array<ByteArray>, first: Int, last: ByteArray,
+                         thinking: Boolean): FormattedPrompt? {
+        val fields = nativePrepare(system, turns, first, last, thinking) ?: return null
+        return FormattedPrompt(String(fields[0]).toInt(), String(fields[1]), String(fields[2]),
+            List(fields.size - 3) { String(fields[it + 3]) })
     }
-
-    fun countTokens(text: String) = nativeCountTokens(text.toByteArray())
 
     /** Read metadata without mapping model weights. */
     fun ggufInfo(path: String): ModelInfo? {
@@ -111,8 +105,8 @@ object Llm {
     fun loadProjector(path: String, threads: Int) = nativeLoadProjector(path.toByteArray(), threads)
 
     /** Shares KV for matching prefixes. Returns the stop reason, or a negative error. */
-    internal fun generate(prompt: String, maxReply: Int, maxReasoning: Int, sink: TokenSink, profile: NpuPowerProfile,
+    internal fun generate(maxReply: Int, maxReasoning: Int, sink: TokenSink, profile: NpuPowerProfile,
                           image: ChatImage? = null): Int =
-        nativeGenerate(prompt.toByteArray(), maxReply, maxReasoning, sink,
+        nativeGenerate(maxReply, maxReasoning, sink,
             image?.rgb, image?.width ?: 0, image?.height ?: 0, profile.id)
 }

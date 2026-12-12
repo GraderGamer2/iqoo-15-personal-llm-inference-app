@@ -33,11 +33,8 @@ data class HfFile(val path: String, val size: Long) {
 /** One downloadable choice: a single GGUF, or all shards of a split model. */
 class HfEntry(val label: String, val files: List<HfFile>) {
     val size: Long = files.sumOf { it.size }
-    val quant: String = Regex("(?i)(IQ\\d(?:_[A-Z]+)?|Q\\d(?:_K)?(?:_[A-Z0-9]+)?|BF16|F16|F32|MXFP4)")
-        .findAll(label).lastOrNull()?.value?.uppercase() ?: ""
-
     fun onDisk(dir: File): Boolean = files.all { it.onDisk(dir) }
-    fun canResume(repo: String, dir: File): Boolean = !onDisk(dir) && files.any { file ->
+    fun canResume(repo: String, dir: File): Boolean = files.any { file ->
         file.onDisk(dir) || file.partial(repo, dir).isFile || file.legacyPart(dir).isFile
     }
 }
@@ -67,7 +64,7 @@ object Hf {
             val o = a.getJSONObject(i)
             val path = o.optString("path")
             if (o.optString("type") != "file" || !path.endsWith(".gguf", true)) continue
-            if (path.contains("mmproj", true)) continue   // vision projectors are not supported yet
+            if (path.contains("mmproj", true)) continue   // Projectors are imported separately.
             val size = o.optJSONObject("lfs")?.optLong("size", 0L)?.takeIf { it > 0 } ?: o.optLong("size")
             files.add(HfFile(path, size))
         }
@@ -171,7 +168,7 @@ object Hf {
         var done = offset
         onBytes(done)
         c.inputStream.use { input ->
-            FileOutputStream(part, offset > 0).use { out ->
+            FileOutputStream(part, offset > 0).buffered(256 * 1024).use { out ->
                 val buf = ByteArray(256 * 1024)
                 var last = System.nanoTime()
                 while (!cancel.get()) {

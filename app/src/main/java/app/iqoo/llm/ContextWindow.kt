@@ -37,3 +37,49 @@ internal fun promptBudget(context: Int, reply: Int, reasoning: Int, image: Boole
     val minimumReply = minOf(reply, maxOf(32, usable / 8))
     return PromptBudget(usable - reserve, usable - minimumReply)
 }
+
+internal class BuiltPrompt(val value: FormattedPrompt, val fits: Boolean)
+
+/** Encode complete exchanges once, including when retrying a search with shorter excerpts. */
+internal class PromptHistory(history: List<Msg>, systemPrompt: String) {
+    private val system = systemPrompt.takeIf { it.isNotBlank() }?.toByteArray()
+    private val turns = buildList {
+        for (i in 0 until history.lastIndex step 2) {
+            val user = history[i]
+            val reply = history[i + 1]
+            if (user.role == "user" && reply.role == "assistant" && reply.content.isNotBlank()) {
+                add(user.content.toByteArray())
+                add(reply.content.toByteArray())
+            }
+        }
+    }.toTypedArray()
+
+    fun fit(text: String, thinking: Boolean, budget: Int, stopped: () -> Boolean): BuiltPrompt? {
+        val last = text.toByteArray()
+        return fitExchanges(turns.size / 2, budget) { skip ->
+            if (stopped()) null else Llm.prepare(system, turns, skip * 2, last, thinking)
+        }
+    }
+}
+
+/**
+ * Most prompts fit immediately or after dropping one exchange. For a long history,
+ * search suffixes by whole turns. Each probe replaces the staged native tokens,
+ * so the final probe must always be the one that generate will consume.
+ */
+internal inline fun fitExchanges(count: Int, budget: Int, prepare: (Int) -> FormattedPrompt?): BuiltPrompt? {
+    var first = 0
+    var last = count
+    var skip = 0
+    while (true) {
+        val prompt = prepare(skip) ?: return null
+        val fits = prompt.tokens in 1..budget
+        if (fits) last = skip else first = skip + 1
+        if (skip == first || first > last) return BuiltPrompt(prompt, fits)
+        skip = when {
+            skip == 0 -> 1
+            skip == 1 && !fits -> last
+            else -> (first + last) ushr 1
+        }
+    }
+}

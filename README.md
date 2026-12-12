@@ -21,6 +21,20 @@ The app has no analytics or app-generated logs. Internet is the only platform pe
 
 Opening the app keeps the selected model asleep. It loads on Send, Load, or Benchmark. While you read, the accelerator releases its performance votes and waits for work. The foreground model retains its weights and prompt cache so another message can start quickly. After the app goes to the background, it releases the loaded model once inference is idle. The next message reloads the model and may need to process the chat history again. Active downloads continue until they finish or you pause them.
 
+## Inference overhead
+
+- CPU workers belong to the loaded context. They block when their graph finishes and are released on unload. The native bridge reuses the same workers during prompt processing, token generation and the model benchmark.
+- Burst keeps the driver's default completion polling. Sustained high caps polling at 2 ms per batch before blocking, and Balanced waits without polling. Drivers that lack nonblocking reads always use blocking waits. These settings do not override Android thermal limits.
+- Adreno programs can be reused from the private Android code cache. A change in the source, compiler options or driver invalidates the relevant binary. This cache contains no conversations.
+- Prompt preparation counts the model's own tokens in native memory. Long histories are trimmed by complete exchanges, with the selected prompt staged for generation. Retrieval still uses fresh evidence for each question.
+- While a thought is collapsed the app keeps accumulating the text without publishing every intermediate thought. Only the live row needs streaming updates. The entire answer and reasoning are saved at the end, including partial replies stopped by the user.
+
+## Verification
+
+Run `gradle :app:test :app:assembleRelease` with the native libraries in place. The Android workflow runs the same tests before publishing. They cover streaming, UTF-8 boundaries, reasoning, prompt selection, backend fallbacks, document ranking and Markdown.
+
+For an on-device comparison, use the same GGUF, context, threads, batch, cache settings and NPU profile. Run **Benchmark model** from the same starting temperature and compare prompt and decode rates separately. The fixed replay uses up to 512 input tokens and 64 decode steps. It excludes sampling and display work. Check longer Web + Think conversations separately, as the short replay does not measure sustained heating.
+
 ## Build
 
 The **Build app** workflow produces a signed ARM64 APK in the `iqoo-llm-apk` artifact. It also supports manual dispatch. The Snapdragon build uses the pinned llama.cpp version, FP16, dot-product and I8MM CPU instructions, O3, LTO, and Clang's precise floating-point model. The build adds Clang's Oryon scheduling flag when available, enables compatible KleidiAI CPU kernels, and strips the ARM libraries. The backend checks each tensor's actual format and shape before offloading.
