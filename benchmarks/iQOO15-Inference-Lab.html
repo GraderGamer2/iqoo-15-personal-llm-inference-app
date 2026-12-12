@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en-US">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>iQOO 15 • Inference and heat</title>
+<style>
+:root {color-scheme:dark; --bg:#0e1515;--panel:#162020;--edge:#2a3939;--ink:#eff7f5;--dim:#aabebb;--mint:#82e3c7;--sun:#ffbd75;--blue:#9ac8ff}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--bg);font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1140px,94vw);margin:36px auto 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid var(--edge);padding-bottom:16px}
+.tag,small{font-weight:650;font-size:.76rem;letter-spacing:.1em;text-transform:uppercase;color:var(--mint)}
+small{color:var(--dim)}
+h1{font-size:clamp(2.05rem,4vw,3rem);letter-spacing:-.045em;line-height:1.12;margin:26px 0 8px}
+h2{font-size:1.35rem;letter-spacing:-.025em;margin:0 0 10px}
+h3{margin:16px 0 6px;font-size:1rem}
+p{margin:8px 0 16px;color:var(--dim);max-width:87ch}
+p:last-child{margin-bottom:0}
+a{color:var(--mint);text-underline-offset:3px}
+.card{background:var(--panel);border:1px solid var(--edge);border-radius:20px;padding:22px;min-width:0}
+.grid{display:grid;grid-template-columns:minmax(270px, .79fr) minmax(0,1.64fr);gap:16px;margin-top:24px}
+.controls>div,.stats,.legend{display:flex;justify-content:space-between;align-items:center;gap:9px}
+button{font:inherit;font-size:.85rem;cursor:pointer;padding:7px 13px;border:0;border-radius:24px;background:#26483f;color:var(--mint)}
+label{display:flex;justify-content:space-between;align-items:baseline;font-size:.93rem;gap:6px;margin:17px 0 0}
+output{color:var(--mint);font-weight:650;white-space:nowrap}
+input{display:block;width:100%;accent-color:var(--mint);margin:8px 0 0;cursor:pointer}
+label[for=power] output{color:var(--sun)}
+#power{accent-color:var(--sun)}
+.stats{align-items:flex-start;gap:10px}
+.stats>div{flex:1}
+strong{font-weight:660}
+.stats strong{display:block;letter-spacing:-.04em;font-size:clamp(1.6rem,3vw,2.35rem)}
+.stats span,.legend,.note,summary,td,th{font-size:.88rem}
+.stats span,.note,td{color:var(--dim)}
+.warm{color:var(--sun)}
+.mint{color:var(--mint)}
+.legend{justify-content:start;flex-wrap:wrap;margin:6px 0 8px;gap:16px}
+.legend b{font-weight:600;white-space:nowrap}
+svg{display:block;width:100%;height:auto;overflow:visible}
+section.card{margin-top:16px}
+summary{cursor:pointer;font-weight:630;color:var(--mint)}
+details{padding-top:15px;margin-top:15px;border-top:1px solid var(--edge)}
+table{border-collapse:collapse;width:100%;text-align:left}
+td,th{padding:10px 7px;border-bottom:1px solid var(--edge);text-align:right;vertical-align:top}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+th{color:var(--ink);font-weight:580}
+td:last-child{color:var(--mint)}td.slower{color:var(--sun)}.rows td:not(:first-child),.rows th:not(:first-child){white-space:nowrap}.rows tr:last-child td{border:0}.rows td:first-child{min-width:8em}td .hint{display:block;font-size:.79rem;color:var(--dim)}.rows{margin:4px 0 18px}h3{margin-top:22px}.muted{color:var(--dim)}.note a{word-break:break-word}
+.table{overflow:auto}code{color:var(--mint);white-space:normal}
+@media(max-width:830px){main{margin-top:18px}.grid{grid-template-columns:1fr}.controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 20px}.controls>div,.controls>p{grid-column:1/-1}.card{padding:17px}.stats span{font-size:.78rem}.controls h2{margin:0}}
+@media(max-width:520px){.controls{display:block}label{margin-top:10px}h2{font-size:1.15rem}.card{padding:14px}.stats strong{font-size:clamp(1rem,5vw,1.4rem)}.tag,small{letter-spacing:.04em;font-size:.69rem}td,th{font-size:.79rem;padding:8px 4px}main{width:94vw}.note{font-size:.84rem}.legend{gap:10px;font-size:.8rem}}
+</style>
+<main>
+<header><span class="tag">nkz’s Inference &nbsp; / &nbsp; 0.5.3</span><small>iQOO 15 &nbsp; • &nbsp; SM8850</small></header>
+<h1>How warm will the phone get?</h1>
+<p>Explore a hypothetical run on the Snapdragon 8 Elite Gen 5. This estimates the rear surface temperature for one reply and the reading time afterward. There are no live sensor readings. <a href="#measurements">Skip to the measured benchmarks</a>.</p>
+<div class="grid">
+<form class="card controls" id="form">
+<div><h2>Run settings</h2><button id="reset" type="button">Reset</button></div>
+<section><label for="power">Whole-phone power <output id="pw"></output></label><input type="range" id="power" min="3" max="9" value="6" step=".25"></section>
+<section><label for="room">Room temperature <output id="rm"></output></label><input type="range" id="room" min="18" max="36" value="25"></section>
+<section><label for="start">Starting surface <output id="st"></output></label><input type="range" id="start" min="18" max="46" value="30"></section>
+<section><label for="tokens">Reasoning + answer <output id="tk"></output></label><input type="range" id="tokens" min="250" max="32000" value="6000" step="250"></section>
+<section><label for="rate">Decode speed <output id="rt"></output></label><input type="range" id="rate" min="2" max="60" value="10" step="1"></section>
+<section><label for="prefill">Prompt processing <output id="pf"></output></label><input type="range" id="prefill" min="0" max="120" value="15" step="5"></section>
+<p class="note">Use the decode rate from your model’s benchmark. Enter total power including the screen. The app’s three power profiles have no measured wattages here.</p>
+</form>
+<div class="card">
+<div class="stats" aria-live="polite">
+<div><span>At reply end</span><strong class="warm" id="temp"></strong></div>
+<div><span>Active time</span><strong id="run"></strong></div>
+<div><span>Active energy</span><strong id="wh"></strong></div>
+</div>
+<svg id="chart" role="img" aria-label="Estimated rear surface temperature in degrees Celsius over the reply followed by five minutes of reading"></svg>
+<div class="legend"><b class="warm">━ Inference</b><b class="mint">━ <span id="readingLabel">Reading for 5 min</span></b></div>
+<p class="note" id="whatif"></p>
+<details><summary>Reading time and cooling</summary>
+<label for="pause">Reading after each reply <output id="pa"></output></label><input type="range" id="pause" min="0" max="15" step=".5" value="5" form="form">
+<label for="rest">Power while reading <output id="rd"></output></label><input type="range" id="rest" min=".5" max="3" step=".25" value="1" form="form">
+<label for="resistance">Thermal resistance <output id="rs"></output></label><input type="range" id="resistance" min="1.8" max="4.4" step=".1" value="2.6" form="form">
+<label for="tau">Response time <output id="tc"></output></label><input type="range" id="tau" min="3" max="15" step="1" value="6" form="form">
+<p class="note">A higher resistance increases the long-run rise per watt. The response time is how long it takes to cover 63% of the gap to a new steady temperature. The button above resets all sliders.</p></details>
+</div></div>
+<section class="card">
+<h2>Continuous inference</h2>
+<p class="note">Each row assumes constant power, even if the phone would normally slow down. Changing the room temperature, starting surface or cooling settings updates all three scenarios.</p>
+<div class="table"><table><thead><tr><th>Power</th><th>1 min</th><th>5 min</th><th>10 min</th><th>20 min</th></tr></thead><tbody id="scenarios"></tbody></table></div>
+<h3>Three replies in a row</h3>
+<p class="note" id="repeated"></p>
+<details open><summary>Where the estimates come from</summary>
+<p class="note">A <a href="https://www.sohu.com/a/945825387_121124374" target="_blank" rel="noopener noreferrer">published iQOO 15 gaming test</a> at 25 °C reported a peak rear temperature of 46.5 °C after 20 minutes at an average 8.455 W. The default model gives 46.4 °C for that workload. Its assumed 30 °C starting surface and six-minute time constant were not measured in the review.</p>
+<p class="note">The same review measured 38.1 °C after 10 minutes at 3.631 W. The default formula gives about 33.6 °C there. That gap illustrates why the results are rough scenarios. Different heat sources, case, airflow, display, network use and thermal throttling can all change the outcome. This cannot predict the battery or chip temperature, a safety limit, or when OriginOS will throttle.</p>
+<p class="note"><code>T(t) = ambient + R × watts + (start − ambient − R × watts) × exp(−t / τ)</code>. Time and τ are in minutes. The same formula runs again for the reading phase. Energy in Wh equals watts multiplied by hours. The model uses one assumed power level for prompt processing and decoding. It excludes pauses for web requests and any power changes from charging or throttling.</p>
+</details>
+</section>
+<section class="card">
+<h2 id="measurements">Measured app code</h2>
+<p>These are host measurements of the app’s code using the same before and after workloads. The Snapdragon CPU, Adreno, Hexagon, and the Android display were not available here.</p>
+<div class="table"><table class="rows"><tr><th>Workload</th><th>0.5.2</th><th>0.5.3</th></tr><tr><td>80 exchanges, 240-token prompt budget, CPU time</td><td>683.82 ms</td><td>53.81 ms</td></tr><tr><td>Same history with room for all 1,712 tokens</td><td>16.49 ms</td><td>15.51 ms</td></tr><tr><td>Java allocation for the tight prompt</td><td>1,431,400 B</td><td>12,936 B</td></tr><tr><td>30,000 characters of collapsed reasoning, snapshots</td><td>750</td><td>1</td></tr><tr><td>Collapsed reasoning, cumulative allocation</td><td>22,787,952 B</td><td>107,360 B</td></tr><tr><td>Expanded reasoning, cumulative allocation</td><td>22,787,952 B</td><td>11,402,280 B</td></tr><tr><td>Rank 320 indexed passages 200 times, CPU time</td><td>103.64 ms</td><td>18.82 ms</td></tr><tr><td>Same ranking, cumulative allocation</td><td>7,779,200 B</td><td>2,513,600 B</td></tr><tr><td>New worker starts during one six-thread replay</td><td>330</td><td>0</td></tr></table></div><h3>CPU model replay</h3><div class="table"><table class="rows"><tr><th>Model and threads</th><th>Prompt tokens/s, old → new</th><th>Decode tokens/s, old → new</th><th>Full replay time, old → new</th></tr><tr><td>SmolVLM-256M-Instruct Q8_0, 2 threads, text</td><td>212.81 → 225.47</td><td>55.41 → 62.43</td><td>3.84 → 3.45 s</td></tr><tr><td>Qwen3-0.6B Q8_0, 6 threads, first series</td><td>105.92 → 84.93</td><td>5.36 → 7.62</td><td>19.59 → 14.95 s</td></tr></table></div><p class="note">The Qwen prompt stage slowed by about 20% in the first series. A local Android build also ran during that series. Its decode rates ranged from 2.02 to 6.87 tokens/s before and 3.11 to 13.63 after. The shared machine is noisy. There is no reliable whole-phone speedup estimate from these numbers.</p><p class="note">The first table uses median thread CPU times and cumulative allocations on JDK 21. Each CPU model series uses six measured replays per version on a shared Xeon Platinum 8573C. Each replay includes a 32-token warm-up, 512 prompt tokens and 64 decode steps. The full timing includes the warm-up. There is no sampling or display work in the replay.</p><p><a href="https://github.com/GraderGamer2/iqoo-15-personal-llm-inference-app/blob/main/PERFORMANCE.md" target="_blank" rel="noopener noreferrer">Test methods, changes and phone checks</a> &nbsp; · &nbsp; <a href="https://github.com/GraderGamer2/iqoo-15-personal-llm-inference-app/actions/runs/48921163490" target="_blank" rel="noopener noreferrer">APK build</a></p>
+</section>
+<p class="note">This file runs offline. It reads no sensors and saves nothing. The reference and source links open only when selected.</p>
+</main>
+<script>
+const el=id=>document.getElementById(id), get=id=>Number(el(id).value), put=(id,text)=>el(id).textContent=text;
+const degree=t=>t.toFixed(1)+' °C', duration=s=>s>=3600?Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m':Math.floor(s/60)+'m '+Math.floor(s%60)+'s';
+function update(){
+ const power=get('power'),room=get('room'),start=get('start'),tokens=get('tokens'),rate=get('rate'),pre=get('prefill'),r=get('resistance'),tau=get('tau');
+ const pause=get('pause'),rest=get('rest'),seconds=tokens/rate+pre,minutes=seconds/60,total=minutes+pause;
+ const temp=(p,t,base=start)=>room+r*p+(base-room-r*p)*Math.exp(-t/tau);
+ const end=temp(power,minutes),cool=temp(rest,pause,end);
+ const second=temp(power,minutes,cool),third=temp(power,minutes,temp(rest,pause,second));
+ put('pa',pause+' min');put('rd',rest+' W');put('readingLabel',pause?'Reading for '+pause+' min':'No reading break');
+ put('repeated','At '+power+' W for '+duration(Math.round(seconds))+' per reply, with '+(pause?pause+' min of reading at '+rest+' W between replies':'no break between replies')+', the modeled rear temperature at the end of each reply is '+degree(end)+', '+degree(second)+' and '+degree(third)+'.');
+ put('pw',power+' W');put('rm',room+' °C');put('st',start+' °C');put('tk',tokens.toLocaleString('en-US')+' tokens');put('rt',rate+' tok/s');put('pf',pre+' s');put('rs',r.toFixed(1)+' °C/W');put('tc',tau+' min');
+ put('temp',degree(end));put('run',duration(Math.round(seconds)));put('wh',(Math.round(seconds*power/36)/100).toFixed(2)+' Wh');
+ const delta=end-temp(power-1,minutes);
+ put('whatif','At the same speed, using 1 W less would lower the modeled end temperature by '+delta.toFixed(1)+' °C.'+(pause?' After '+pause+' min of reading at '+rest+' W, the original run reaches '+degree(cool)+'.':''));
+ const svg=el('chart'),width=Math.max(285,Math.floor(svg.clientWidth)),height=width<450?225:257;
+ const l=38,t=28,right=width-12,bottom=height-33;
+ const lo=Math.floor((Math.min(start,end,cool)-1)/5)*5,hi=Math.ceil((Math.max(start,end,cool)+1)/5)*5;
+ const X=m=>l+(right-l)*m/total,Y=c=>bottom-(bottom-t)*(c-lo)/(hi-lo);
+ svg.setAttribute('aria-label','Rear temperature starts at '+degree(start)+', ends the reply at '+degree(end)+' and reaches '+degree(cool)+' after '+pause+' minutes of reading.');
+ svg.setAttribute('viewBox','0 0 '+width+' '+height);
+ let html='<g fill="#aabebb" font-size="11"><text x="3" y="13">°C</text>';
+ for(let y=lo;y<=hi;y+=hi-lo>30?10:5){
+  html+='<line x1="'+l+'" x2="'+right+'" y1="'+Y(y)+'" y2="'+Y(y)+'" stroke="#334545"/><text x="23" text-anchor="end" y="'+(Y(y)+4)+'">'+y+'</text>';
+ }
+ let tick=[.02,.05,.1,.25,.5,1,2,3,5,10,15,20,30,45,60,90].find(x=>total/x<=(width<420?4:7))||90;
+ for(let v=0;v<=total;v+=tick)if(X(v)<right-31)html+='<text x="'+X(v)+'" text-anchor="middle" y="'+(bottom+20)+'">'+Number(v.toFixed(2))+'</text>';
+ html+='<text x="'+right+'" y="'+(bottom+20)+'" text-anchor="end">min</text></g>';
+ function curve(begin,until,fn,color){
+  let d='';for(let i=0;i<=150;i++){let m=begin+(until-begin)*i/150;d+=(i?' L':'M')+X(m).toFixed(2)+' '+Y(fn(m)).toFixed(2);}
+  return '<path d="'+d+'" stroke="'+color+'" fill="none" stroke-width="3" stroke-linecap="round"/>';
+ }
+ html+='<line x1="'+X(minutes)+'" x2="'+X(minutes)+'" y1="'+t+'" y2="'+bottom+'" stroke="#9baead" stroke-dasharray="3 5"/>';
+ html+=curve(0,minutes,m=>temp(power,m),'#ffbd75')+(pause?curve(minutes,total,m=>temp(rest,m-minutes,end),'#82e3c7'):'');
+ html+='<circle cx="'+X(minutes)+'" cy="'+Y(end)+'" r="4.8" fill="#ffbd75"/><text x="'+Math.min(right-33,Math.max(l+36,X(minutes)))+'" y="15" text-anchor="middle" fill="#ffbd75" font-size="12">Reply ends</text>';
+ svg.innerHTML=html;
+ el('scenarios').innerHTML=[4,6,8].map(p=>'<tr><td>'+p+' W</td>'+[1,5,10,20].map(m=>'<td>'+degree(temp(p,m))+'</td>').join('')+'</tr>').join('');
+}
+document.addEventListener('input',update);
+el('form').addEventListener('submit',e=>e.preventDefault());
+el('reset').addEventListener('click',()=>{el('form').reset();update()});
+window.addEventListener('resize',update);update();
+</script>
+</html>

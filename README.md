@@ -31,6 +31,8 @@ Opening the app keeps the selected model asleep. It loads on Send, Load, or Benc
 
 ## Verification
 
+See the [0.5.3 performance report](PERFORMANCE.md) for measurements, the [offline temperature simulator](benchmarks/iQOO15-Inference-Lab.html) and on-device checks.
+
 Run `gradle :app:test :app:assembleRelease` with the native libraries in place. The Android workflow runs the same tests before publishing. They cover streaming, UTF-8 boundaries, reasoning, prompt selection, backend fallbacks, document ranking and Markdown.
 
 For an on-device comparison, use the same GGUF, context, threads, batch, cache settings and NPU profile. Run **Benchmark model** from the same starting temperature and compare prompt and decode rates separately. The fixed replay uses up to 512 input tokens and 64 decode steps. It excludes sampling and display work. Check longer Web + Think conversations separately, as the short replay does not measure sustained heating.
